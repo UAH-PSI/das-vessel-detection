@@ -113,7 +113,7 @@ def make_synthetic_dataset(root: str) -> dict:
             data = base * (1.0 + 0.1 * rng.standard_normal((n_windows, N_CHANNELS, N_POINTS)))
             data = np.abs(data) + 1e-33
             with h5py.File(path, "w") as handle:
-                handle.create_dataset("features", data=data.astype(np.float64))
+                handle.create_dataset("X", data=data.astype(np.float64))
             manifest[fname] = {"label": label, "day": day, "n_windows": n_windows,
                                "path": path}
     return {"vessel_dir": vessel_dir, "noise_dir": noise_dir, "manifest": manifest}
@@ -319,19 +319,19 @@ def test_fail_loudly(dataset: dict, root: str) -> None:
     print("\n[4] Fail-loudly behaviour")
     vdir, ndir = dataset["vessel_dir"], dataset["noise_dir"]
 
-    # Missing 'features' dataset.
+    # Missing 'X' dataset.
     bad_dir = os.path.join(root, "bad_missing_key")
     os.makedirs(bad_dir, exist_ok=True)
     with h5py.File(os.path.join(bad_dir, "feat_bad_20260928_data.h5"), "w") as handle:
         handle.create_dataset("other", data=np.zeros((4, 2, 10)))
-    expect_error("missing 'features' dataset raises",
+    expect_error("missing 'X' dataset raises",
                  lambda: load_directory_dataset(bad_dir, ndir))
 
     # Wrong shape (too few channels).
     bad_dir2 = os.path.join(root, "bad_shape")
     os.makedirs(bad_dir2, exist_ok=True)
     with h5py.File(os.path.join(bad_dir2, "feat_bad_20260928_data.h5"), "w") as handle:
-        handle.create_dataset("features", data=np.zeros((4, 3, N_POINTS)))
+        handle.create_dataset("X", data=np.zeros((4, 3, N_POINTS)))
     expect_error("wrong channel count raises with --expected_channels",
                  lambda: load_directory_dataset(bad_dir2, ndir, expected_channels=N_CHANNELS))
 
@@ -347,37 +347,24 @@ def test_fail_loudly(dataset: dict, root: str) -> None:
     bad_dir3 = os.path.join(root, "bad_date")
     os.makedirs(bad_dir3, exist_ok=True)
     with h5py.File(os.path.join(bad_dir3, "no_date_here.h5"), "w") as handle:
-        handle.create_dataset("features",
+        handle.create_dataset("X",
                               data=np.abs(3e-30 * (1 + np.random.RandomState(0).standard_normal(
                                   (4, N_CHANNELS, N_POINTS)))))
     expect_error("file name without YYYYMMDD raises",
                  lambda: load_directory_dataset(bad_dir3, ndir))
 
-    # Alternative features key (the real sample files store 'X', not 'features').
-    alt_vdir = os.path.join(root, "alt_vessel")
-    alt_ndir = os.path.join(root, "alt_noise")
-    os.makedirs(alt_vdir, exist_ok=True)
-    os.makedirs(alt_ndir, exist_ok=True)
+    # The dataset key is 'X' and is never guessed: a file stored under the
+    # legacy 'features' key must fail loudly instead.
+    legacy_dir = os.path.join(root, "legacy_key")
+    os.makedirs(legacy_dir, exist_ok=True)
     rng = np.random.RandomState(9)
-    with h5py.File(os.path.join(alt_vdir, "feat_vessel_20260928_data.h5"), "w") as handle:
+    with h5py.File(os.path.join(legacy_dir, "feat_vessel_20260928_data.h5"), "w") as handle:
         handle.create_dataset(
-            "X",
+            "features",
             data=np.abs(3e-30 * (1 + 0.1 * rng.standard_normal((5, N_CHANNELS, N_POINTS)))),
         )
-    with h5py.File(os.path.join(alt_ndir, "feat_noise_20260928_data.h5"), "w") as handle:
-        handle.create_dataset(
-            "X",
-            data=np.abs(1e-31 * (1 + 0.1 * rng.standard_normal((5, N_CHANNELS, N_POINTS)))),
-        )
-    try:
-        alt = load_directory_dataset(alt_vdir, alt_ndir, features_key="X",
-                                     expected_channels=N_CHANNELS)
-        check("--features_key X loads files storing 'X'",
-              alt["X"].shape[0] == 10 and int(alt["y"].sum()) == 5)
-    except Exception as exc:
-        check("--features_key X loads files storing 'X'", False, str(exc))
-    expect_error("default key still fails loudly on an 'X'-only directory",
-                 lambda: load_directory_dataset(alt_vdir, alt_ndir))
+    expect_error("file stored under legacy 'features' key fails loudly",
+                 lambda: load_directory_dataset(legacy_dir, ndir))
 
 
 def test_end_to_end(dataset: dict, root: str) -> None:

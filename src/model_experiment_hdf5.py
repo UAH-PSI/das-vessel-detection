@@ -154,7 +154,6 @@ def parse_args():
     parser.add_argument('--vessel_dir', type=str, default=None, help="[directory mode] Directory containing vessel-class feature HDF5 files (all windows are class 1)")
     parser.add_argument('--noise_dir', type=str, default=None, help="[directory mode] Directory containing noise-class feature HDF5 files (all windows are class 0)")
     parser.add_argument('--scale_factor', type=float, default=9112677.961649183 ** 2, help="[directory mode] Multiplier applied to the stored LINEAR power to undo the sensitivity division done during extraction (default: 9112677.961649183**2)")
-    parser.add_argument('--features_key', type=str, default="features", help="[directory mode] Name of the dataset inside each HDF5 file holding the (n_windows, n_channels, n_points) feature windows; never guessed, a missing key fails loudly")
     parser.add_argument('--expected_channels', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many channels (e.g. 500)")
     parser.add_argument('--expected_points', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many points per window (e.g. 100)")
     parser.add_argument('--instance_stride_seconds', type=int, default=10, help="[directory mode] Spacing between synthesized timestamps of consecutive windows inside one file")
@@ -402,8 +401,6 @@ def parse_args():
             parser.error(f'Unsupported --cv_mode {args.cv_mode!r}; only "leave_one_day_out" exists.')
         if args.cv_n_splits is not None and args.cv_n_splits <= 0:
             parser.error('--cv_n_splits must be positive when provided.')
-        if not args.features_key or not args.features_key.strip():
-            parser.error('--features_key must be a non-empty dataset name.')
     else:
         if args.cv_strict != "false":
             parser.error('--cv_strict is only meaningful with --use_directory_mode true.')
@@ -418,8 +415,6 @@ def parse_args():
         for opt, value in directory_only_opts.items():
             if value is not None:
                 parser.error(f'--{opt} is only meaningful with --use_directory_mode true.')
-        if args.features_key != "features":
-            parser.error('--features_key is only meaningful with --use_directory_mode true.')
         if args.expected_channels is not None or args.expected_points is not None:
             parser.error('--expected_channels/--expected_points are only meaningful with '
                          '--use_directory_mode true.')
@@ -563,7 +558,6 @@ def main():
                 expected_points=config.get('expected_points'),
                 instance_stride_seconds=config.get('instance_stride_seconds', 10),
                 synthetic_base_time=config.get('synthetic_base_time', "2026-01-01T00:00:00"),
-                features_key=config.get('features_key', 'features'),
             )
         except Exception as e:
             logger.error("Failed to load directory-based dataset: %s", e)

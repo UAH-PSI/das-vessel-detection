@@ -676,11 +676,11 @@ evaluation, and reporting stack are unchanged.
   (for the 500-channel extract: `(n_windows, 500, 100)`). Every window in every
   file of this directory is class 1 (vessel).
 * `--noise_dir` behaves the same for class 0 (noise). No file mixes classes.
-* The feature dataset is named by `--features_key` (default `features`). The
-  key is never guessed: a missing key fails loudly and lists the datasets the
-  file does contain. The current sample files in `data/vessel` and `data/noise`
-  store the windows under the key `X` (dtype float32, gzip-compressed), so they
-  require `--features_key X`; float32 input is cast to float64 before the
+* The feature dataset is named `X` — a fixed key matching the feature
+  extraction output (the current sample files in `data/vessel` and
+  `data/noise` store dtype float32, gzip-compressed windows under `X`). The
+  key is never guessed: a file without an `X` dataset fails loudly and lists
+  the datasets it does contain. float32 input is cast to float64 before the
   scale correction.
 * The stored values are linear power divided by the DAS sensitivity
   (`9112677.961649183` rad/(m·strain)) during extraction, so they are
@@ -730,7 +730,6 @@ python src/model_experiment_hdf5.py \
   --use_directory_mode true \
   --vessel_dir /data/das_features/vessel \
   --noise_dir /data/das_features/noise \
-  --features_key X \
   --scale_factor 83040899632726.72 \
   --expected_channels 500 \
   --expected_points 100 \
@@ -751,8 +750,6 @@ python src/model_experiment_hdf5.py \
   --mlflow_tracking_uri sqlite:///mlflow.db
 ```
 
-Use `--features_key X` for files that store the windows under `X` (the current
-sample files do); omit it for files that use the documented `features` key.
 `--scale_factor 83040899632726.72` is `9112677.961649183**2`; omitting
 `--scale_factor` uses the same default. `--classification_thresholds` is not
 needed: labels come from the directories, and the threshold only keeps the
@@ -770,7 +767,7 @@ every discrepancy with the documented layout:
 
 ```bash
 python scripts/validate_directory_data.py \
-  --vessel_dir data/vessel --noise_dir data/noise --features_key X
+  --vessel_dir data/vessel --noise_dir data/noise
 ```
 
 It checks the raw file inventory (keys, dtypes, shapes), the sensitivity²
@@ -784,9 +781,9 @@ buildable yet (e.g. a single day group).
 in a temporary directory (no real data required) and verifies: labels match
 directories, no instance crosses a file boundary, no day leaks between fold
 sides, log-scaled features have non-zero variance, the loader fails loudly on
-a missing feature dataset / wrong shape / epsilon collapse / missing date /
-wrong `--features_key`, and a full leave-one-day-out XGBoost run writes metrics
-whose support matches the synthetic instance count. Run it with:
+a missing `X` dataset / wrong shape / epsilon collapse / missing date / a file
+stored under a wrong dataset key, and a full leave-one-day-out XGBoost run
+writes metrics whose support matches the synthetic instance count. Run it with:
 
 ```bash
 python scripts/smoke_directory_mode.py

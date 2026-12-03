@@ -8,11 +8,11 @@ label directories instead of a single file containing `X`, `y` and `datetimes`.
 
 Layout assumptions (mirrors the Marlinks-style DAS feature extract):
 
-* `<vessel_dir>` contains HDF5 files whose `features` dataset holds 10-second
+* `<vessel_dir>` contains HDF5 files whose `X` dataset holds 10-second
   windows of linear optical power, shape `(n_windows, n_channels, n_points)`.
   Every window in every file of that directory belongs to the vessel class (1).
 * `<noise_dir>` behaves the same for the noise class (0).  No file mixes classes.
-* The `features` values are LINEAR power divided by the DAS sensitivity during
+* The `X` values are LINEAR power divided by the DAS sensitivity during
   extraction (e.g. amplitude / 9112677.961649183 rad/(m*strain)), so the stored
   power is sensitivity^2 too small.  `--scale_factor` is multiplied into the
   linear power (in float64) before the dB reduction so that `10*log10(power)`
@@ -30,7 +30,7 @@ Layout assumptions (mirrors the Marlinks-style DAS feature extract):
   form the test split, every other file forms the train split.
 
 Everything here fails loudly (ValueError) instead of silently degrading:
-missing `features` dataset, wrong ndim or a channel/point count inconsistent
+missing `X` dataset, wrong ndim or a channel/point count inconsistent
 with `--expected_channels` / `--expected_points`, zero variance after log
 scaling, non-positive scale factor, files without a parsable `YYYYMMDD`, a
 vessel file that would be classified as noise (or vice versa), and folds whose
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 # SENSITIVITY**2; multiplying by that factor restores physical linear power.
 DEFAULT_SCALE_FACTOR = 9112677.961649183 ** 2
 
-DATASET_KEY = "features"
+DATASET_KEY = "X"
 DATE_PATTERN = re.compile(r"(\d{8})")
 HDF5_EXTENSIONS = (".h5", ".hdf5", ".hdf")
 
@@ -113,7 +113,6 @@ def _validate_and_scale_window(
     expected_channels: Optional[int],
     expected_points: Optional[int],
     variance_check: bool = True,
-    features_key: str = DATASET_KEY,
 ) -> np.ndarray:
     """Apply the sensitivity^2 correction and validate shape/variance of one window.
 
@@ -124,30 +123,30 @@ def _validate_and_scale_window(
         data = data[np.newaxis, ...]
     if data.ndim != 3:
         raise DirectoryDataSourceError(
-            f"'{source}': '{features_key}' must be 3-D (n_windows, n_channels, "
+            f"'{source}': '{DATASET_KEY}' must be 3-D (n_windows, n_channels, "
             f"n_points) or 2-D (n_channels, n_points); got shape {data.shape} "
             f"({data.ndim}-D)."
         )
     n_windows, n_channels, n_points = data.shape
     if n_windows == 0:
-        raise DirectoryDataSourceError(f"'{source}': '{features_key}' has zero windows.")
+        raise DirectoryDataSourceError(f"'{source}': '{DATASET_KEY}' has zero windows.")
     if n_channels <= 0 or n_points <= 0:
         raise DirectoryDataSourceError(
-            f"'{source}': '{features_key}' has an empty channel or point dimension: {data.shape}."
+            f"'{source}': '{DATASET_KEY}' has an empty channel or point dimension: {data.shape}."
         )
     if expected_channels is not None and n_channels != expected_channels:
         raise DirectoryDataSourceError(
-            f"'{source}': '{features_key}' has {n_channels} channels but "
+            f"'{source}': '{DATASET_KEY}' has {n_channels} channels but "
             f"--expected_channels is {expected_channels}."
         )
     if expected_points is not None and n_points != expected_points:
         raise DirectoryDataSourceError(
-            f"'{source}': '{features_key}' has {n_points} points per window but "
+            f"'{source}': '{DATASET_KEY}' has {n_points} points per window but "
             f"--expected_points is {expected_points}."
         )
     if not np.issubdtype(data.dtype, np.floating):
         raise DirectoryDataSourceError(
-            f"'{source}': '{features_key}' has dtype {data.dtype}; expected floating-point "
+            f"'{source}': '{DATASET_KEY}' has dtype {data.dtype}; expected floating-point "
             "linear power."
         )
 
@@ -156,7 +155,7 @@ def _validate_and_scale_window(
     if not np.all(np.isfinite(scaled)):
         non_finite = int(np.count_nonzero(~np.isfinite(scaled)))
         raise DirectoryDataSourceError(
-            f"'{source}': '{features_key}' contains {non_finite} non-finite value(s) after "
+            f"'{source}': '{DATASET_KEY}' contains {non_finite} non-finite value(s) after "
             f"applying the scale factor {scale_factor!r}."
         )
 
@@ -168,7 +167,7 @@ def _validate_and_scale_window(
         spread = float(log_scaled.max() - log_scaled.min())
         if spread <= 0.0:
             raise DirectoryDataSourceError(
-                f"'{source}': '{features_key}' has zero range after applying the scale "
+                f"'{source}': '{DATASET_KEY}' has zero range after applying the scale "
                 f"factor and log scaling (all values collapse to the 10*log10(1e-23) "
                 "epsilon). Check --scale_factor and --apply_log."
             )
@@ -185,7 +184,6 @@ def _load_one_file(
     base_time: datetime,
     start_offset_windows: int = 0,
     variance_check: bool = True,
-    features_key: str = DATASET_KEY,
 ) -> Dict[str, Any]:
     """Load one feature file and return its validated window block plus metadata."""
     source = path
@@ -193,13 +191,13 @@ def _load_one_file(
         raise DirectoryDataSourceError(f"File does not exist: {path}")
 
     with h5py.File(path, "r") as handle:
-        if features_key not in handle:
+        if DATASET_KEY not in handle:
             available = ", ".join(sorted(handle.keys())) or "<none>"
             raise DirectoryDataSourceError(
-                f"'{source}': missing required dataset '{features_key}' "
+                f"'{source}': missing required dataset '{DATASET_KEY}' "
                 f"(available datasets: {available})."
             )
-        raw = handle[features_key]
+        raw = handle[DATASET_KEY]
         # Optional per-window ROI/segment ids, when the extraction stored them.
         # They split the file into segments so that no instance may cross an
         # internal ROI join.  Windows are still reduced within this file only.
@@ -209,7 +207,7 @@ def _load_one_file(
             if roi_raw.shape[0] != raw.shape[0]:
                 raise DirectoryDataSourceError(
                     f"'{source}': 'roi_ids' has {roi_raw.shape[0]} entries but "
-                    f"'{features_key}' has {raw.shape[0]} windows; they must match 1:1."
+                    f"'{DATASET_KEY}' has {raw.shape[0]} windows; they must match 1:1."
                 )
             try:
                 roi_ids = roi_raw.astype(int)
@@ -226,7 +224,6 @@ def _load_one_file(
         expected_channels,
         expected_points,
         variance_check=variance_check,
-        features_key=features_key,
     )
     day = extract_date_from_filename(path)
 
@@ -264,16 +261,10 @@ def load_directory_dataset(
     instance_stride_seconds: int = 10,
     synthetic_base_time: str = "2026-01-01T00:00:00",
     variance_check: bool = True,
-    features_key: str = DATASET_KEY,
 ) -> Dict[str, Any]:
     """Build the directory-based training quadruple from vessel/noise folders.
 
-    `features_key` names the dataset holding the 10-second windows inside each
-    file ('features' by default; the current sample files store it as 'X').
-    The key is never guessed: a missing key fails loudly with the available
-    dataset names listed.
-
-    Returns a dict with:
+        Returns a dict with:
       X               float64 linear power (sensitivity-corrected), (n_windows, ch, pts)
       y               int8 labels (1 = vessel dir, 0 = noise dir)
       datetimes       list[str] ISO-8601 timestamps (synthesized per file)
@@ -283,10 +274,6 @@ def load_directory_dataset(
       file_records    list[dict] per-file metadata (see _load_one_file)
       days            sorted list of distinct 'YYYY-MM-DD' day strings
     """
-    if not features_key or not isinstance(features_key, str):
-        raise DirectoryDataSourceError(
-            f"--features_key must be a non-empty dataset name; got {features_key!r}."
-        )
     if scale_factor is None or not np.isfinite(scale_factor) or scale_factor <= 0:
         raise DirectoryDataSourceError(
             f"--scale_factor must be a positive finite number; got {scale_factor!r}. "
@@ -321,7 +308,6 @@ def load_directory_dataset(
             base_time=base_time,
             start_offset_windows=window_offset,
             variance_check=variance_check,
-            features_key=features_key,
         )
         window_offset += record["n_windows"]
         file_records.append(record)

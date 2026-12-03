@@ -14,7 +14,7 @@ Exit codes:
 
 Usage:
     python scripts/validate_directory_data.py \
-        --vessel_dir data/vessel --noise_dir data/noise --features_key X
+        --vessel_dir data/vessel --noise_dir data/noise
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 
 from directory_data_loader import (  # noqa: E402
+    DATASET_KEY,
     DEFAULT_SCALE_FACTOR,
     DirectoryDataSourceError,
     build_leave_one_day_folds,
@@ -45,7 +46,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--vessel_dir", type=str, default=os.path.join("data", "vessel"))
     parser.add_argument("--noise_dir", type=str, default=os.path.join("data", "noise"))
-    parser.add_argument("--features_key", type=str, default="features")
     parser.add_argument("--scale_factor", type=float, default=DEFAULT_SCALE_FACTOR)
     parser.add_argument("--expected_channels", type=int, default=None)
     parser.add_argument("--expected_points", type=int, default=None)
@@ -70,21 +70,17 @@ def main() -> int:
         for path in files:
             with h5py.File(path, "r") as handle:
                 keys = sorted(handle.keys())
-                if args.features_key in handle:
-                    ds = handle[args.features_key]
+                if DATASET_KEY in handle:
+                    ds = handle[DATASET_KEY]
                     shape, dtype = ds.shape, ds.dtype
                 else:
                     shape, dtype = None, None
             print(f"  {path}")
-            print(f"      keys={keys}  '{args.features_key}': shape={shape} dtype={dtype}")
-            if args.features_key not in keys:
-                failures.append(f"{path}: missing '{args.features_key}' (has {keys})")
+            print(f"      keys={keys}  '{DATASET_KEY}': shape={shape} dtype={dtype}")
+            if DATASET_KEY not in keys:
+                failures.append(f"{path}: missing '{DATASET_KEY}' (has {keys})")
             all_files.append((path, label, shape, dtype))
 
-    if args.features_key != "features":
-        findings.append(
-            f"features key is '{args.features_key}', not the documented 'features'"
-        )
     dtypes = {str(d) for _, _, _, d in all_files if d is not None}
     if dtypes and dtypes != {"float64"}:
         findings.append(f"stored dtypes {sorted(dtypes)} (loader casts to float64 before scaling)")
@@ -103,7 +99,6 @@ def main() -> int:
             scale_factor=args.scale_factor,
             expected_channels=args.expected_channels,
             expected_points=args.expected_points,
-            features_key=args.features_key,
         )
     except DirectoryDataSourceError as exc:
         print(f"  FAIL: {exc}")
