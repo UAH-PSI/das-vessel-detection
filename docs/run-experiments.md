@@ -662,7 +662,143 @@ For regression:
 
 Replace these descriptions with the exact metadata from the retained Joblib. This closes the chain from command, through stored configuration and metrics, to a reproducible scientific claim.
 
-## 16. Unused command-line arguments
+## 16. Directory-based binary vessel/noise mode
+
+The pipeline can also train the binary classification task from two directories
+of feature HDF5 files instead of a single file containing `X`, `y` and
+`datetimes`. This mode is additive: the reducer, model files, hyperparameters,
+evaluation, and reporting stack are unchanged.
+
+### 16.1 Expected data layout
+
+* `--vessel_dir` contains HDF5 files whose feature dataset holds 10-second
+  windows of **linear** power with shape `(n_windows, n_channels, n_points)`
+  (for the 500-channel extract: `(n_windows, 500, 100)`). Every window in every
+  file of this directory is class 1 (vessel).
+* `--noise_dir` behaves the same for class 0 (noise). No file mixes classes.
+* The feature dataset is named `X` — a fixed key matching the feature
+  extraction output (the current sample files in `data/vessel` and
+  `data/noise` store dtype float32, gzip-compressed windows under `X`). The
+  key is never guessed: a file without an `X` dataset fails loudly and lists
+  the datasets it does contain. float32 input is cast to float64 before the
+  scale correction.
+* The stored values are linear power divided by the DAS sensitivity
+  (`9112677.961649183` rad/(m·strain)) during extraction, so they are
+  `SENSITIVITY**2` too small. `--scale_factor` (default
+  `9112677.961649183**2` ≈ 8.304e13) is multiplied into the linear power in
+  float64 before the dB reduction so `10*log10(power)` lands near −180…−140 dB.
+  Without it, `log(max(x, 1e-23))` collapses every value to the −230 dB
+  epsilon and the task is unlearnable.
+* The files contain **no** `y` and **no** `datetimes` datasets. Labels come
+  from the directory; timestamps are synthesized at 10-second spacing
+  (`--instance_stride_seconds`) starting from `--synthetic_base_time`. Each
+  file receives its own non-overlapping time range, so datetime order equals
+  (file, window) order.
+* File names must embed a `YYYYMMDD` recording day (the first 8-digit run in
+  the file name). Several files may share a day; they form one day group.
+* If a file stores an optional `roi_ids` dataset (one integer per window), each
+  ROI becomes its own reduction segment. Without it, the whole file is one
+  segment. ROI boundaries are otherwise **not** recoverable from the files.
+
+### 16.2 Folds and leakage guarantees
+
+Folds are leave-one-day-out: all files of the test day form the test split,
+every other file forms the train split. Every fold asserts that no day appears
+on both sides. A day that contains only one class cannot be evaluated as a
+binary fold: by default it is skipped with a warning, and `--cv_strict true`
+raises instead. `--cv_n_splits` restricts the plan to a deterministic random
+subset of the evaluable days.
+
+Reduction never crosses a file boundary: `TripletReducer` runs once per segment
+and the outputs are concatenated, so no 50-second instance is ever built from
+windows of two recordings. Files or segments too short to form one instance are
+skipped with a warning. Known limitation: when ROI boundaries are not stored,
+windows adjacent to an internal ROI join inside one file may mix two
+recording fragments; likewise, `--instance_window` majority voting uses the
+repo's flat sliding window, which can span a segment boundary exactly as it can
+span a day boundary in the original mode.
+
+### 16.3 Example command
+
+Equivalent to the best classification launcher (section 1.3) adapted to the
+directory data source. Note the absence of `--reduce_to_size`: the 500-channel
+extract spans the same fibre extent as the paper's 250-channel data, so no
+center crop is applied.
+
+```bash
+python src/model_experiment_hdf5.py \
+  --use_directory_mode true \
+  --vessel_dir /data/das_features/vessel \
+  --noise_dir /data/das_features/noise \
+  --scale_factor 83040899632726.72 \
+  --expected_channels 500 \
+  --expected_points 100 \
+  --model_file models/baseline_xgb_classification_model.py \
+  --is_NN false \
+  --is_regression false \
+  --n_seconds 50 \
+  --n_overlapping_seconds -10 \
+  --average_signals channel \
+  --apply_log true \
+  --instance_window 5 \
+  --use_mid_target true \
+  --join_higher_classes true \
+  --balance_classes unbalanced \
+  --random_state 42 \
+  --run_name xgboost-classification-directory-vessel-noise \
+  --mlflow_experiment_name DAS-XGBoost-classification-directory \
+  --mlflow_tracking_uri sqlite:///mlflow.db
+```
+
+`--scale_factor 83040899632726.72` is `9112677.961649183**2`; omitting
+`--scale_factor` uses the same default. `--classification_thresholds` is not
+needed: labels come from the directories, and the threshold only keeps the
+legacy polarity logic from inverting them.
+
+Leave-one-day-out folds need at least two distinct `YYYYMMDD` day groups
+across the two directories; with a single day the run fails loudly because
+holding out the only day would leave an empty training split.
+
+### 16.4 Validation and smoke tests
+
+`scripts/validate_directory_data.py` runs the loader-level checks against
+**real** feature files (default: `data/vessel` and `data/noise`) and reports
+every discrepancy with the documented layout:
+
+```bash
+python scripts/validate_directory_data.py \
+  --vessel_dir data/vessel --noise_dir data/noise
+```
+
+It checks the raw file inventory (keys, dtypes, shapes), the sensitivity²
+correction and resulting dB range, the epsilon-clamp fraction, log-scaled
+variance, label/directory agreement, segment identity, per-file 50 s instance
+counts, and leave-one-day-out fold feasibility. Exit codes: `0` valid and
+folds buildable, `1` hard validation failure, `2` data valid but folds not
+buildable yet (e.g. a single day group).
+
+`scripts/smoke_directory_mode.py` builds a tiny synthetic vessel/noise dataset
+in a temporary directory (no real data required) and verifies: labels match
+directories, no instance crosses a file boundary, no day leaks between fold
+sides, log-scaled features have non-zero variance, the loader fails loudly on
+a missing `X` dataset / wrong shape / epsilon collapse / missing date / a file
+stored under a wrong dataset key, and a full leave-one-day-out XGBoost run
+writes metrics whose support matches the synthetic instance count. Run it with:
+
+```bash
+python scripts/smoke_directory_mode.py
+```
+
+Measured on the current sample files (`feat_vessel_20260916_data.h5`,
+`feat_noise_20260916_data.h5`; 55 + 50 windows, 500×100, float32): without the
+scale correction **every** value sits at the −230 dB epsilon; with
+`SENSITIVITY**2` the 10·log10 range is ≈ [−230, −141] dB and only 0.0005% of
+values (the ~1e-39 lower tail) clamp at the 1e-23 epsilon. The documented
+−180…−140 dB expectation describes the upper half of the distribution; the
+reducer's `log(max(x, 1e-23))` floor only touches the extreme tail. Both files
+share the day 2026-09-16, so folds cannot be built from these samples alone.
+
+## 17. Unused command-line arguments
 
 The active pipeline accepts the following compatibility arguments but does not use them. Supplying them has no effect on execution or persisted artifact naming:
 
@@ -670,7 +806,7 @@ The active pipeline accepts the following compatibility arguments but does not u
 - `--vessel_joblib_path` does not affect targets or model execution.
 - `--skip_if_output_exists` does not check for existing outputs or skip a run; rely on automatically unique paths and do not reuse an explicit `--joblib_save_file`.
 
-## 17. Disclaimer
+## 18. Disclaimer
 
 This guide describes research software that may contain bugs, incomplete features, or documentation errors. Experiment results can depend on the dataset version, selected dates, class and threshold conventions, preprocessing, model configuration, random seeds, software dependencies, and evaluation options.
 

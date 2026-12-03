@@ -146,8 +146,21 @@ def format_array_for_log(arr, name="array", sample_size=5):
 def parse_args():
     # parser must show default values in help text
     parser = argparse.ArgumentParser(description="Run ML experiment with HDF5 vessel dataset", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--h5_path', type=str, required=True, help="Path to HDF5 dataset")
+    parser.add_argument('--h5_path', type=str, default=None, help="Path to HDF5 dataset (required unless --use_directory_mode true)")
     parser.add_argument('--model_file', type=str, required=True, help="Path to Python script with a `load_model` function")
+
+    # Directory-based binary vessel/noise mode (additive data source)
+    parser.add_argument('--use_directory_mode', type=str, default="false", choices=["true", "false"], help="Build the dataset from vessel/noise directories of feature HDF5 files instead of a single --h5_path file (binary classification only)")
+    parser.add_argument('--vessel_dir', type=str, default=None, help="[directory mode] Directory containing vessel-class feature HDF5 files (all windows are class 1)")
+    parser.add_argument('--noise_dir', type=str, default=None, help="[directory mode] Directory containing noise-class feature HDF5 files (all windows are class 0)")
+    parser.add_argument('--scale_factor', type=float, default=9112677.961649183 ** 2, help="[directory mode] Multiplier applied to the stored LINEAR power to undo the sensitivity division done during extraction (default: 9112677.961649183**2)")
+    parser.add_argument('--expected_channels', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many channels (e.g. 500)")
+    parser.add_argument('--expected_points', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many points per window (e.g. 100)")
+    parser.add_argument('--instance_stride_seconds', type=int, default=10, help="[directory mode] Spacing between synthesized timestamps of consecutive windows inside one file")
+    parser.add_argument('--synthetic_base_time', type=str, default="2026-01-01T00:00:00", help="[directory mode] ISO-8601 timestamp assigned to the first window of every file")
+    parser.add_argument('--cv_mode', type=str, default=None, choices=[None, "leave_one_day_out"], help="[directory mode] Cross-validation fold strategy (default: leave_one_day_out)")
+    parser.add_argument('--cv_n_splits', type=int, default=None, help="[directory mode] Number of day folds to use; default uses every evaluable day (leave-one-day-out)")
+    parser.add_argument('--cv_strict', type=str, default="false", choices=["true", "false"], help="[directory mode] Raise instead of skipping days that contain only one class")
     parser.add_argument('--is_NN', type=str, default="false", choices=["true", "false"], help="Use Neural Network?")
 
     # Neural Network hyperparameters (only used when --is_NN true)
@@ -374,6 +387,44 @@ def parse_args():
 
     args = parser.parse_args()
 
+    # Directory-mode argument validation (fail loudly, never silently fall back)
+    if args.use_directory_mode == "true":
+        if args.h5_path is not None:
+            parser.error('--use_directory_mode true cannot be combined with --h5_path; '
+                         'the dataset comes from --vessel_dir/--noise_dir.')
+        if not args.vessel_dir or not args.noise_dir:
+            parser.error('--use_directory_mode true requires both --vessel_dir and --noise_dir.')
+        if args.is_regression == "true":
+            parser.error('--use_directory_mode true supports binary classification only; '
+                         '--is_regression must be false.')
+        if args.cv_mode not in (None, "leave_one_day_out"):
+            parser.error(f'Unsupported --cv_mode {args.cv_mode!r}; only "leave_one_day_out" exists.')
+        if args.cv_n_splits is not None and args.cv_n_splits <= 0:
+            parser.error('--cv_n_splits must be positive when provided.')
+    else:
+        if args.cv_strict != "false":
+            parser.error('--cv_strict is only meaningful with --use_directory_mode true.')
+        if args.h5_path is None:
+            parser.error('--h5_path is required unless --use_directory_mode true.')
+        directory_only_opts = {
+            'vessel_dir': args.vessel_dir,
+            'noise_dir': args.noise_dir,
+            'cv_mode': args.cv_mode,
+            'cv_n_splits': args.cv_n_splits,
+        }
+        for opt, value in directory_only_opts.items():
+            if value is not None:
+                parser.error(f'--{opt} is only meaningful with --use_directory_mode true.')
+        if args.expected_channels is not None or args.expected_points is not None:
+            parser.error('--expected_channels/--expected_points are only meaningful with '
+                         '--use_directory_mode true.')
+        if args.synthetic_base_time != "2026-01-01T00:00:00":
+            parser.error('--synthetic_base_time is only meaningful with --use_directory_mode true.')
+        if args.instance_stride_seconds != 10:
+            parser.error('--instance_stride_seconds is only meaningful with --use_directory_mode true.')
+        if args.scale_factor != 9112677.961649183 ** 2:
+            parser.error('--scale_factor is only meaningful with --use_directory_mode true.')
+
     # Require both target_file and target_key if one is provided
     if (args.target_file is None) ^ (args.target_key is None):
         parser.error('Both --target_file and --target_key must be provided together')
@@ -415,7 +466,11 @@ def main():
     logger.info("Command line: %s", shlex.join([sys.executable, *sys.argv]))
 
     # Log start and configuration
-    logger.info("Starting HDF5 pipeline for %s", args.h5_path)
+    if args.use_directory_mode == "true":
+        logger.info("Starting HDF5 pipeline in DIRECTORY mode (vessel=%s, noise=%s)",
+                    args.vessel_dir, args.noise_dir)
+    else:
+        logger.info("Starting HDF5 pipeline for %s", args.h5_path)
     logger.debug("Config: %s", json.dumps(vars(args), indent=2, default=str))
 
     # Convert relevant string-bools to bools
@@ -435,6 +490,8 @@ def main():
     config['skip_if_output_exists'] = str2bool(config['skip_if_output_exists'])
     config['invert_threshold_logic'] = str2bool(config['invert_threshold_logic'])
     config['center_truth'] = str2bool(config['center_truth'])
+    config['use_directory_mode'] = str2bool(config['use_directory_mode'])
+    config['cv_strict'] = str2bool(config['cv_strict'])
     config['save_fold_txt'] = str2bool(config.get('save_fold_txt', False))
 
     # Parse param_grid JSON if present
@@ -442,7 +499,19 @@ def main():
         config['param_grid'] = json.loads(config['param_grid'])
 
     # Normalize classification thresholds and retain the legacy internal key.
-    if config.get('classification_thresholds') is None:
+    if config.get('use_directory_mode'):
+        # Directory mode has no distance targets: labels come from the
+        # vessel/noise directories and the threshold is never applied to them.
+        # The value is retained only so downstream reporting sees the same
+        # metadata schema as threshold-based runs.
+        config['classification_thresholds'] = config.get('classification_thresholds') or [1000]
+        logger.info(
+            "Directory mode: classification threshold %s is recorded for metadata "
+            "compatibility only; labels come from the vessel/noise directories and "
+            "the threshold is not applied.",
+            config['classification_thresholds'],
+        )
+    elif config.get('classification_thresholds') is None:
         config['classification_thresholds'] = [1000]
         logger.info("Using default classification threshold: 1000 meters")
     else:
@@ -465,13 +534,63 @@ def main():
     # Use correct output keys (keep legacy compatibility)
     config['output'] = config.get('joblib_save_file', config.get('output'))
 
-    logger.info("Step 1: Load HDF5 data from %s", config['h5_path'])
-    loader = HDF5DataLoader(config['h5_path'])
-    try:
-        X, y, datetimes = loader.load()
-    except Exception as e:
-        logger.error("Failed to load HDF5 data: %s", e)
-        exit(1)
+    if config.get('use_directory_mode'):
+        # Directory mode: labels come from the vessel/noise directories (1 =
+        # vessel, 0 = noise) and the reducer runs per source segment inside the
+        # executor (never across file boundaries), so the single-file
+        # load/threshold/reduce path below is skipped entirely.  The directory
+        # labels are already the classification targets; --classification_thresholds
+        # is recorded but never applied to them.
+        logger.info(
+            "Step 1: Load directory-based dataset (vessel=%s, noise=%s)",
+            config['vessel_dir'], config['noise_dir'],
+        )
+        from directory_data_loader import (
+            DirectoryDataSourceError,
+            load_directory_dataset,
+        )
+        try:
+            directory_dataset = load_directory_dataset(
+                vessel_dir=config['vessel_dir'],
+                noise_dir=config['noise_dir'],
+                scale_factor=config['scale_factor'],
+                expected_channels=config.get('expected_channels'),
+                expected_points=config.get('expected_points'),
+                instance_stride_seconds=config.get('instance_stride_seconds', 10),
+                synthetic_base_time=config.get('synthetic_base_time', "2026-01-01T00:00:00"),
+            )
+        except Exception as e:
+            logger.error("Failed to load directory-based dataset: %s", e)
+            raise SystemExit(1) from e
+        config['directory_dataset'] = directory_dataset
+        config['X'] = directory_dataset['X']
+        config['y'] = directory_dataset['y']
+        config['datetimes'] = directory_dataset['datetimes']
+        config['fold_day'] = directory_dataset['fold_day']
+        config['segment_id'] = directory_dataset['segment_id']
+        config['source_file'] = directory_dataset['source_file']
+
+        logger.info("Directory mode: skipping single-file target preparation and reduction")
+        logger.info("Ready to call executor with prepared data and config.")
+        executor = PipelineExecutorHDF5(is_regression=False, config=config)
+        try:
+            executor.run()
+        except DirectoryDataSourceError as e:
+            logger.error("Directory-mode dataset/fold validation failed: %s", e)
+            raise SystemExit(1) from e
+        logger.info(
+            "HDF5 pipeline execution complete for directories (%s, %s)",
+            config['vessel_dir'], config['noise_dir'],
+        )
+        return
+    else:
+        logger.info("Step 1: Load HDF5 data from %s", config['h5_path'])
+        loader = HDF5DataLoader(config['h5_path'])
+        try:
+            X, y, datetimes = loader.load()
+        except Exception as e:
+            logger.error("Failed to load HDF5 data: %s", e)
+            exit(1)
 
     # Keep original HDF5 'y' for optional filtering, regardless of override
     y_h5 = y

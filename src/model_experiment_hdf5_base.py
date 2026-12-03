@@ -1,7 +1,7 @@
 import os
 import random
 import numpy as np
-from typing import List, Optional, Union, Literal
+from typing import List, Optional, Sequence, Union, Literal, Tuple
 from datetime import datetime, time, timedelta
 from joblib import dump
 from sklearn.model_selection import train_test_split
@@ -1546,8 +1546,143 @@ class PipelineExecutorHDF5:
 
         return ''
 
+    def _build_directory_cv_folds(self) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+        """Build and leakage-check leave-one-day-out folds for directory mode."""
+        from directory_data_loader import build_leave_one_day_folds, check_fold_leakage
+
+        dataset = self.config.get("directory_dataset")
+        if not dataset:
+            raise ValueError(
+                "use_directory_mode is enabled but config['directory_dataset'] is missing."
+            )
+        folds = build_leave_one_day_folds(
+            dataset,
+            n_splits=self.config.get("cv_n_splits"),
+            random_state=self.config.get("random_state", 42),
+            strict=self.config.get("cv_strict", False),
+        )
+        check_fold_leakage(dataset, folds)
+        return folds
+
+    def _directory_day_slices(self, folds: Sequence[Tuple[str, np.ndarray, np.ndarray]]):
+        """Yield per-fold arrays after reducing within source segments.
+
+        Reduction never crosses a file/ROI boundary: the reducer runs once per
+        segment (contiguous run of equal `segment_id` in the concatenated
+        order) and the outputs are concatenated in segment order.  Files or
+        segments too short to form one instance are skipped with a warning.
+        """
+        X = self.config["X"]
+        y = self.config["y"]
+        datetimes = np.asarray(self.config["datetimes"], dtype=object)
+        fold_day = np.asarray(self.config["fold_day"], dtype=object)
+        segment_id = np.asarray(self.config["segment_id"])
+        source_file = np.asarray(self.config["source_file"], dtype=object)
+
+        n_seconds = int(self.config.get("n_seconds", 50))
+        n_overlapping_seconds = self.config.get("n_overlapping_seconds", None)
+        average_signals = self.config.get("average_signals", "channel")
+        apply_log = self.config.get("apply_log", True)
+        time_offset_seconds = self.config.get("time_offset_seconds", None)
+        join_higher_classes = self.config.get("join_higher_classes", True)
+        use_mid_target = self.config.get("use_mid_target", True)
+        center_truth = self.config.get("center_truth", False)
+
+        # Contiguous segment runs in the concatenated order.
+        segment_bounds = []  # (segment_id, start, end)
+        run_start = 0
+        for i in range(1, len(segment_id) + 1):
+            if i == len(segment_id) or segment_id[i] != segment_id[run_start]:
+                segment_bounds.append((int(segment_id[run_start]), run_start, i))
+                run_start = i
+
+        def reduce_segment(mask):
+            """Reduce one segment; returns (X, y, dt) or None when too short."""
+            idx = np.nonzero(mask)[0]
+            if idx.size == 0:
+                return None
+            # Contiguity check: a segment must be one contiguous run.
+            if idx[-1] - idx[0] + 1 != idx.size:
+                raise ValueError(
+                    "Directory mode: segment ids are not contiguous; cannot reduce "
+                    "per segment without crossing boundaries."
+                )
+            reducer = TripletReducer(
+                X[idx], y[idx], datetimes[idx],
+                n_seconds=n_seconds,
+                n_overlapping_seconds=n_overlapping_seconds,
+                average_signals=average_signals,
+                apply_log=apply_log,
+                epsilon=1e-23,
+                time_offset_seconds=time_offset_seconds,
+                join_higher_classes=join_higher_classes,
+                use_mid_target=use_mid_target,
+                center_truth=center_truth,
+            )
+            X_red, y_red, dt_red = reducer.reduce_triplets()
+            if len(y_red) == 0:
+                logger.warning(
+                    "Skipping segment %d (%s): only %d windows, too short to form "
+                    "one %d s instance.",
+                    int(segment_id[idx[0]]), source_file[idx[0]], idx.size, n_seconds,
+                )
+                return None
+            return X_red, y_red, [str(d) for d in dt_red]
+
+        for test_day, train_mask, test_mask in folds:
+            # Hard no-leakage assertion per fold: days must not overlap between sides.
+            train_days = set(fold_day[train_mask].tolist())
+            test_days = set(fold_day[test_mask].tolist())
+            overlap = train_days & test_days
+            if overlap:
+                raise ValueError(
+                    f"Fold for test day {test_day}: day leakage detected, overlapping days: "
+                    f"{sorted(overlap)}."
+                )
+
+            def side_arrays(side_mask):
+                Xs, ys, dts = [], [], []
+                for _seg_id, start, end in segment_bounds:
+                    seg_mask = np.zeros_like(side_mask)
+                    seg_mask[start:end] = True
+                    combined = side_mask & seg_mask
+                    if not combined.any():
+                        continue
+                    reduced = reduce_segment(combined)
+                    if reduced is None:
+                        continue
+                    Xr, yr, dtr = reduced
+                    Xs.append(Xr)
+                    ys.append(yr)
+                    dts.extend(dtr)
+                if not Xs:
+                    return None, None, None
+                return np.concatenate(Xs, axis=0), np.concatenate(ys), dts
+
+            X_train, y_train, dt_train = side_arrays(train_mask)
+            X_test, y_test, dt_test = side_arrays(test_mask)
+            if X_train is None or X_test is None:
+                raise ValueError(
+                    f"Fold for test day {test_day}: no complete instance could be "
+                    "formed on one side after per-segment reduction."
+                )
+            # Real datetime objects so ModelEvaluator can sort by time.
+            dt_train = [datetime.fromisoformat(d) for d in dt_train]
+            dt_test = [datetime.fromisoformat(d) for d in dt_test]
+            yield (test_day, X_train, y_train, dt_train,
+                   X_test, y_test, dt_test, len(folds))
+
     def run(self):
         logger.info("Running HDF5 pipeline...")
+
+        # Directory-based binary vessel/noise mode takes its own fold loop.
+        if self.config.get('use_directory_mode', False):
+            if self.is_regression:
+                raise ValueError(
+                    "Directory mode is binary-classification only; --is_regression must be false."
+                )
+            self._run_directory_cv()
+            return
 
         # Get prepared arrays from config
         X = self.config['X']
@@ -2259,6 +2394,313 @@ class PipelineExecutorHDF5:
                         "Failed to log threshold-evaluation result artifacts to MLflow: %s",
                         e,
                     )
+            self.log_completion_instructions(joblib_path, csv_path)
+            for handler in logging.getLogger().handlers:
+                handler.flush()
+
+            log_file = self.config.get('log_file')
+            if log_file and os.path.isfile(log_file):
+                try:
+                    mlflow.log_artifact(log_file, artifact_path="logs")
+                except Exception as e:
+                    logger.warning("Failed to upload execution log to MLflow: %s", e)
+
+    def _run_directory_cv(self):
+        """Leave-one-day-out CV over directory-based vessel/noise feature files.
+
+        Mirrors the date-range classification loop of `run()` (same reducer
+        outputs, same balancer, same training/evaluation/aggregation stack and
+        reporting) but the folds come from `directory_data_loader` instead of a
+        test-date range, and every fold asserts that no day leaks between the
+        train and test sides.
+        """
+        X = self.config['X']
+        y = self.config['y']
+        datetimes = self.config['datetimes']
+        instance_window = self.config.get('instance_window', None)
+        freq_limit_joblib = self.config.get('freq_limit_joblib', None)
+        center_ground_truth = self.config.get('center_truth', False)
+
+        folds = self._build_directory_cv_folds()
+        if not folds:
+            raise ValueError("Directory CV produced no folds.")
+
+        dataset = self.config.get('directory_dataset') or {}
+        file_records = dataset.get('file_records', [])
+
+        run_name = self.config.get('mlflow_run_name') or self.config.get('run_name', 'run')
+
+        mlflow_tracking_uri = self.config.get('mlflow_tracking_uri')
+        if mlflow_tracking_uri:
+            mlflow.set_tracking_uri(mlflow_tracking_uri)
+            logger.info(f"MLflow tracking URI set to: {mlflow_tracking_uri}")
+        else:
+            logger.info("MLflow tracking URI not set, using default (local mlruns folder)")
+
+        mlflow.set_experiment(
+            self.config.get('mlflow_experiment_name', 'Marlinks-NS-DAS-dataset')
+        )
+
+        with mlflow.start_run(run_name=run_name):
+            execution_id = self.config.get('execution_id')
+            if execution_id:
+                mlflow.set_tag('execution_id', execution_id)
+
+            params_to_log = {
+                k: v for k, v in self.config.items()
+                if k not in ['X', 'y', 'datetimes', 'fold_day', 'segment_id',
+                             'source_file', 'directory_dataset']
+            }
+            params_to_log['n_cv_folds'] = len(folds)
+            params_to_log['cv_day_plan'] = [test_day for test_day, _, _ in folds]
+            if file_records:
+                params_to_log['source_files'] = [
+                    {'file': rec['source'], 'day': rec['day'], 'label': rec['label'],
+                     'n_windows': rec['n_windows']}
+                    for rec in file_records
+                ]
+            mlflow.log_params(params_to_log)
+
+            metrics_aggregator = MetricsAggregator(is_regression=False)
+            total_folds = len(folds)
+
+            for fold_index, (test_day, X_train, y_train, dt_train,
+                                X_test, y_test, dt_test, _n) in enumerate(
+                    self._directory_day_slices(folds)):
+                fold_label = f"{fold_index + 1}/{total_folds}"
+                logger.info("Processing fold %s (test day %s)...", fold_label, test_day)
+
+                # Per-fold class assertions (both classes required on each side).
+                for side_name, yy in (("train", y_train), ("test", y_test)):
+                    classes = set(np.unique(yy).tolist())
+                    if len(classes) < 2:
+                        raise ValueError(
+                            f"Fold {fold_label} (test day {test_day}): {side_name} split "
+                            f"contains only class(es) {sorted(classes)}; binary "
+                            "classification requires both classes on both sides."
+                        )
+
+                balancer = Balancer(X_train, y_train, dt_train)
+                X_train, y_train, dt_train = balancer.balance(
+                    self.config['balance_classes'],
+                    random_state=self.config['random_state']
+                )
+                # Balancer returns np.array(dt) (a 0-d object array for a list
+                # of datetime objects); restore a 1-D object array so
+                # ModelEvaluator can sort/index it.
+                dt_train = np.asarray(dt_train, dtype=object).ravel()
+
+                model = self.train_model(
+                    X_train,
+                    y_train,
+                    X_test,
+                    y_test,
+                    fold_label=fold_label,
+                )
+
+                evaluator = ModelEvaluator(
+                    model,
+                    X_train,
+                    X_test,
+                    y_train,
+                    y_test,
+                    None,
+                    dt_train=dt_train,
+                    dt_test=dt_test,
+                    instance_window=instance_window,
+                    freq_limit_joblib=freq_limit_joblib,
+                    compute_daywise_bootstrap=self.config.get('compute_daywise_bootstrap', False),
+                    center_ground_truth=center_ground_truth,
+                    include_predictions=self.config.get('include_predictions', True),
+                )
+                day_metrics = evaluator.evaluate_on_test_set()
+                # AUC is undefined for a one-class test fold; skip it loudly instead.
+                if 'auc' in day_metrics and (day_metrics['auc'] is None
+                                             or (isinstance(day_metrics['auc'], float)
+                                                 and np.isnan(day_metrics['auc']))):
+                    logger.warning(
+                        "Fold %s (test day %s): AUC is undefined for this fold; "
+                        "omitting it from the aggregate.", fold_label, test_day)
+                    day_metrics.pop('auc', None)
+                # Keep 'day' in the plain YYYY-MM-DD form used by the
+                # date-range mode so reporting/plotting keys match.
+                day_metrics['day'] = test_day
+                day_metrics['fold_label'] = fold_label
+                metrics_aggregator.add_metrics(day_metrics)
+                log_performance_results(
+                    day_metrics,
+                    is_regression=False,
+                    scope="daily evaluation",
+                    day=test_day,
+                    fold_label=fold_label,
+                )
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            # Aggregate fold-level reports exactly like the date-range path.
+            aggregated_metrics = metrics_aggregator.compute_averages()
+            aggregated_metrics['metrics_by_day'] = metrics_aggregator.metrics
+
+            from model_csv_report import (
+                compute_global_accuracy, compute_weighted_f1,
+                bootstrap_metric
+            )
+
+            cms = [np.array(d['confusion_matrix']).reshape(2, 2)
+                   for d in metrics_aggregator.metrics]
+            global_cm = sum(cms)
+
+            def class_precision(cm, cls):
+                true_positive = cm[cls, cls]
+                predicted_positive = cm[:, cls].sum()
+                return true_positive / predicted_positive if predicted_positive else 0.0
+
+            def class_recall(cm, cls):
+                true_positive = cm[cls, cls]
+                actual_positive = cm[cls, :].sum()
+                return true_positive / actual_positive if actual_positive else 0.0
+
+            def class_f1(cm, cls):
+                precision = class_precision(cm, cls)
+                recall = class_recall(cm, cls)
+                return (2 * precision * recall / (precision + recall)
+                        if (precision + recall) > 0 else 0.0)
+
+            supports = global_cm.sum(axis=1)
+            total = supports.sum()
+
+            def support_weighted(cm, cls_metric):
+                cm_supports = cm.sum(axis=1)
+                cm_total = cm_supports.sum()
+                return sum(cls_metric(cm, cls) * cm_supports[cls]
+                           for cls in range(cm.shape[0])) / cm_total if cm_total else 0.0
+
+            global_accuracy = compute_global_accuracy(global_cm)
+            global_weighted_f1 = compute_weighted_f1(global_cm)
+            global_weighted_precision = support_weighted(global_cm, class_precision)
+            global_weighted_recall = support_weighted(global_cm, class_recall)
+
+            cm_values = [np.array(d['confusion_matrix']).reshape(2, 2)
+                         for d in metrics_aggregator.metrics]
+            f1_ci = bootstrap_metric(cm_values, compute_weighted_f1, n_bootstrap=1000, random_seed=42)
+            acc_ci = bootstrap_metric(cm_values, compute_global_accuracy, n_bootstrap=1000, random_seed=42)
+            prec_ci = bootstrap_metric(cm_values, lambda cm: support_weighted(cm, class_precision),
+                                       n_bootstrap=1000, random_seed=42)
+            rec_ci = bootstrap_metric(cm_values, lambda cm: support_weighted(cm, class_recall),
+                                      n_bootstrap=1000, random_seed=42)
+
+            per_class_f1 = {}
+            per_class_precision = {}
+            per_class_recall = {}
+            for cls in range(global_cm.shape[0]):
+                per_class_f1[str(cls)] = (
+                    class_f1(global_cm, cls),
+                    bootstrap_metric(cm_values, lambda cm, c=cls: class_f1(cm, c),
+                                     n_bootstrap=1000, random_seed=42),
+                )
+                per_class_precision[str(cls)] = (
+                    class_precision(global_cm, cls),
+                    bootstrap_metric(cm_values, lambda cm, c=cls: class_precision(cm, c),
+                                     n_bootstrap=1000, random_seed=42),
+                )
+                per_class_recall[str(cls)] = (
+                    class_recall(global_cm, cls),
+                    bootstrap_metric(cm_values, lambda cm, c=cls: class_recall(cm, c),
+                                     n_bootstrap=1000, random_seed=42),
+                )
+
+            auc_values = [d.get('auc', None) for d in metrics_aggregator.metrics
+                          if 'auc' in d]
+            auc_result = None
+            if auc_values:
+                auc_mean = float(np.mean(auc_values))
+                if len(auc_values) > 1:
+                    rng = np.random.RandomState(self.config.get('random_state', 42))
+                    auc_boot = [float(np.mean(rng.choice(auc_values, size=len(auc_values),
+                                                         replace=True)))
+                                for _ in range(1000)]
+                    auc_lo, auc_hi = np.percentile(auc_boot, [2.5, 97.5])
+                else:
+                    auc_lo = auc_hi = auc_mean
+                auc_result = (auc_mean, (float(auc_lo), float(auc_hi)))
+
+            aggregated_metrics['average_confusion_matrix'] = (
+                global_cm / total if total else global_cm
+            )
+            aggregated_metrics['aggregated_confusion_matrix'] = global_cm
+            aggregated_metrics['final_results'] = {
+                'accuracy': (global_accuracy, (float(acc_ci[0]), float(acc_ci[1]))),
+                'f1': (global_weighted_f1, (float(f1_ci[0]), float(f1_ci[1]))),
+                'precision': (global_weighted_precision, (float(prec_ci[0]), float(prec_ci[1]))),
+                'recall': (global_weighted_recall, (float(rec_ci[0]), float(rec_ci[1]))),
+                'per_class': per_class_f1,
+                'per_class_precision': per_class_precision,
+                'per_class_recall': per_class_recall,
+            }
+            if auc_result is not None:
+                aggregated_metrics['final_results']['auc'] = auc_result
+
+            log_performance_results(
+                aggregated_metrics,
+                is_regression=False,
+                scope="global date-range evaluation",
+            )
+
+            # Log classification metrics to MLflow (same naming as date-range mode).
+            classification_metrics_to_log = {
+                'global_accuracy': global_accuracy,
+                'global_accuracy_low_CI': float(acc_ci[0]),
+                'global_accuracy_high_CI': float(acc_ci[1]),
+                'global_weighted_f1': global_weighted_f1,
+                'global_weighted_f1_low_CI': float(f1_ci[0]),
+                'global_weighted_f1_high_CI': float(f1_ci[1]),
+                'global_weighted_precision': global_weighted_precision,
+                'global_weighted_precision_low_CI': float(prec_ci[0]),
+                'global_weighted_precision_high_CI': float(prec_ci[1]),
+                'global_weighted_recall': global_weighted_recall,
+                'global_weighted_recall_low_CI': float(rec_ci[0]),
+                'global_weighted_recall_high_CI': float(rec_ci[1]),
+            }
+            for cls, (value, (lo, hi)) in per_class_f1.items():
+                classification_metrics_to_log[f'class_{cls}_f1'] = float(value)
+                classification_metrics_to_log[f'class_{cls}_f1_low_CI'] = float(lo)
+                classification_metrics_to_log[f'class_{cls}_f1_high_CI'] = float(hi)
+            if auc_result is not None:
+                classification_metrics_to_log['global_auc'] = float(auc_result[0])
+                classification_metrics_to_log['global_auc_low_CI'] = float(auc_result[1][0])
+                classification_metrics_to_log['global_auc_high_CI'] = float(auc_result[1][1])
+            mlflow.log_metrics(classification_metrics_to_log)
+
+            # Per-fold metrics plot (same helper as date-range mode).
+            try:
+                artifact_creator = MLflowArtifactCreator()
+                per_day_plot = artifact_creator.create_per_day_metrics_plot(
+                    metrics_aggregator.metrics,
+                    'f1',
+                    'F1-Score (Weighted)',
+                    'Per-Day F1 Performance',
+                )
+                mlflow.log_artifact(per_day_plot, artifact_path="per_day_metrics")
+                os.unlink(per_day_plot)
+                logger.info("Per-day classification metrics plot logged to MLflow")
+            except Exception as e:
+                logger.warning(f"Failed to create per-day metrics plot: {e}")
+
+            joblib_path = JoblibSaver.save(
+                file_path=self.config['joblib_save_file'],
+                data=aggregated_metrics,
+                metadata=self.config,
+                output_suffix=self.config.get('output_suffix', '')
+            )
+            CsvSaver.save(joblib_path, aggregated_metrics)
+            csv_path = os.path.splitext(joblib_path)[0] + '.csv'
+            try:
+                mlflow.log_artifact(joblib_path, artifact_path="results")
+                if os.path.exists(csv_path):
+                    mlflow.log_artifact(csv_path, artifact_path="results")
+            except Exception as e:
+                logger.warning("Failed to log result artifacts to MLflow: %s", e)
             self.log_completion_instructions(joblib_path, csv_path)
             for handler in logging.getLogger().handlers:
                 handler.flush()
