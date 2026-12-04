@@ -11,7 +11,7 @@ import uuid
 
 from data_splitter_hdf5 import TripletReducer, TripletRegressionReducer
 from hdf5_data_loader import HDF5DataLoader
-from model_experiment_hdf5_base import PipelineExecutorHDF5
+from model_experiment_hdf5_base import PipelineExecutorHDF5, TrackingStoreNotWritableError
 # from model_experiment_hdf5_base import FlexibleModelExecutor  # To be implemented or adapted
 
 logging.addLevelName(logging.INFO, "INF")
@@ -578,6 +578,9 @@ def main():
         except DirectoryDataSourceError as e:
             logger.error("Directory-mode dataset/fold validation failed: %s", e)
             raise SystemExit(1) from e
+        except TrackingStoreNotWritableError as e:
+            logger.error("MLflow tracking store is not writable: %s", e)
+            raise SystemExit(1) from e
         logger.info(
             "HDF5 pipeline execution complete for directories (%s, %s)",
             config['vessel_dir'], config['noise_dir'],
@@ -750,7 +753,11 @@ def main():
 
     logger.info("Ready to call executor with prepared data and config.")
     executor = PipelineExecutorHDF5(is_regression=config['is_regression'], config=config)
-    executor.run()
+    try:
+        executor.run()
+    except TrackingStoreNotWritableError as e:
+        logger.error("MLflow tracking store is not writable: %s", e)
+        raise SystemExit(1) from e
     logger.info("HDF5 pipeline execution complete for %s", args.h5_path)
 
 if __name__ == "__main__":

@@ -467,6 +467,235 @@ def test_end_to_end(dataset: dict, root: str) -> None:
               "feat_vessel_20260928 copy.h5" in params.get("source_files", ""))
 
 
+def _directory_cli_cmd(dataset: dict, results_dir: str, mlflow_uri: str,
+                       run_name: str, log_dir: str) -> list:
+    """CLI command for a full directory-mode run on the synthetic dataset."""
+    return [
+        sys.executable, os.path.join(SRC_DIR, "model_experiment_hdf5.py"),
+        "--use_directory_mode", "true",
+        "--vessel_dir", dataset["vessel_dir"],
+        "--noise_dir", dataset["noise_dir"],
+        "--scale_factor", str(DEFAULT_SCALE_FACTOR),
+        "--expected_channels", str(N_CHANNELS),
+        "--expected_points", str(N_POINTS),
+        "--model_file", os.path.join(REPO_ROOT, "models", "baseline_xgb_classification_model.py"),
+        "--n_seconds", "50",
+        "--n_overlapping_seconds", "-10",
+        "--average_signals", "channel",
+        "--apply_log", "true",
+        "--instance_window", "5",
+        "--balance_classes", "unbalanced",
+        "--random_state", "42",
+        "--results_dir", results_dir,
+        "--log_dir", log_dir,
+        "--mlflow_tracking_uri", mlflow_uri,
+        "--mlflow_experiment_name", "smoke-directory-mode",
+        "--run_name", run_name,
+    ]
+
+
+def _find_result_files(results_dir: str):
+    """Split the joblib files under results_dir into (metrics, model) lists."""
+    joblibs, models = [], []
+    for dirpath, _dirnames, filenames in os.walk(results_dir):
+        for name in filenames:
+            if not name.endswith(".joblib"):
+                continue
+            path = os.path.join(dirpath, name)
+            (models if name.endswith("_model.joblib") else joblibs).append(path)
+    return joblibs, models
+
+
+def test_tracking_failure_resilience(dataset: dict, root: str) -> None:
+    print("\n[6] Tracking-store resilience (fail-fast probe, save-first, guarded logging)")
+    env = dict(os.environ, PYTHONPATH=SRC_DIR)
+    sys.path.insert(0, SRC_DIR)
+
+    # --- 6.1 Unit: the startup writability probe --------------------------
+    from model_experiment_hdf5_base import (
+        TrackingStoreNotWritableError,
+        _probe_tracking_store_writable,
+        _safe_mlflow_run,
+    )
+
+    healthy_db = "sqlite:///" + os.path.join(root, "probe_healthy.db").replace("\\", "/")
+    probe_ok, probe_detail = True, ""
+    try:
+        _probe_tracking_store_writable(healthy_db)
+    except Exception as e:  # pragma: no cover - only on failure
+        probe_ok, probe_detail = False, str(e)
+    check("probe passes for a writable sqlite store", probe_ok, probe_detail)
+
+    raised = False
+    try:
+        _probe_tracking_store_writable(
+            "sqlite:////proc/das-smoke-no-such-dir/mlflow.db")
+    except TrackingStoreNotWritableError:
+        raised = True
+    except Exception as e:  # pragma: no cover - only on failure
+        check("probe raises TrackingStoreNotWritableError for an unwritable store",
+              False, f"wrong exception: {e}")
+        raised = True
+    check("probe raises TrackingStoreNotWritableError for an unwritable store", raised)
+
+    skipped = True
+    try:
+        _probe_tracking_store_writable("http://tracking.invalid:5000")
+        _probe_tracking_store_writable("sqlite://")
+        _probe_tracking_store_writable(None)
+    except Exception as e:  # pragma: no cover - only on failure
+        skipped = False
+        print(f"    unexpected probe failure for skippable URI: {e}")
+    check("probe skips remote / in-memory / unset stores", skipped)
+
+    file_store = os.path.join(root, "probe_filestore", "mlruns")
+    fs_ok = True
+    try:
+        _probe_tracking_store_writable(file_store)
+    except Exception as e:  # pragma: no cover - only on failure
+        fs_ok = False
+        print(f"    file-store probe failed: {e}")
+    check("probe passes for a writable file store (creates the directory)",
+          fs_ok and os.path.isdir(file_store))
+
+    # --- 6.2 Unit: _safe_mlflow_run semantics ------------------------------
+    import mlflow
+    from mlflow.tracking import MlflowClient
+    unit_uri = "sqlite:///" + os.path.join(root, "unit.db").replace("\\", "/")
+    mlflow.set_tracking_uri(unit_uri)
+    client = MlflowClient()
+
+    with _safe_mlflow_run("unit-finished") as r:
+        pass
+    status = client.get_run(r.info.run_id).info.status
+    check("_safe_mlflow_run marks a completed body FINISHED",
+          status == "FINISHED", status)
+
+    r2, body_raised = None, False
+    try:
+        with _safe_mlflow_run("unit-failed") as r2:
+            raise ValueError("boom")
+    except ValueError:
+        body_raised = True
+    failed_ok = (body_raised and r2 is not None
+                 and client.get_run(r2.info.run_id).info.status == "FAILED")
+    check("_safe_mlflow_run propagates body errors and marks the run FAILED",
+          failed_ok)
+
+    orig_end_run = mlflow.end_run
+
+    def _readonly_end_run(*args, **kwargs):
+        raise RuntimeError("attempt to write a readonly database")
+
+    mlflow.end_run = _readonly_end_run
+    escaped = False
+    try:
+        with _safe_mlflow_run("unit-endrun-fail"):
+            pass
+    except Exception:
+        escaped = True
+    finally:
+        mlflow.end_run = orig_end_run
+    check("_safe_mlflow_run survives a failing end_run (warning, not crash)",
+          not escaped)
+
+    # --- 6.3 CLI: happy path now also persists the trained model -----------
+    uri_ok = "sqlite:///" + os.path.join(root, "mlflow_ok.db").replace("\\", "/")
+    cmd = _directory_cli_cmd(dataset, os.path.join(root, "res_ok"), uri_ok,
+                             "smoke-resilience-ok", os.path.join(root, "logs_ok"))
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=1200)
+    check("resilience: happy-path run exits 0", proc.returncode == 0,
+          f"rc={proc.returncode}\n--- stderr tail ---\n{proc.stderr[-1500:]}")
+    joblibs, models = _find_result_files(os.path.join(root, "res_ok"))
+    check("resilience: metrics joblib written", len(joblibs) == 1, str(joblibs))
+    check("resilience: trained model joblib written next to metrics",
+          len(models) == 1, str(models))
+    if joblibs:
+        check("resilience: metrics CSV written next to joblib",
+              os.path.isfile(os.path.splitext(joblibs[0])[0] + ".csv"))
+    # MlflowClient binds the tracking URI at construction time, so build a
+    # fresh client per store.
+    mlflow.set_tracking_uri(uri_ok)
+    client_ok = MlflowClient()
+    experiment = client_ok.get_experiment_by_name("smoke-directory-mode")
+    runs = client_ok.search_runs([experiment.experiment_id]) if experiment else []
+    ok_metrics_logged = bool(
+        runs and runs[0].info.status == "FINISHED"
+        and "global_weighted_f1" in runs[0].data.metrics)
+    check("resilience: happy-path run FINISHED with global metrics in MLflow",
+          ok_metrics_logged,
+          f"runs={len(runs)}")
+
+    # --- 6.4 CLI: log_metrics failure mid-run keeps the local results ------
+    wrapper = os.path.join(root, "wrapper_readonly_metrics.py")
+    with open(wrapper, "w", encoding="utf-8") as fh:
+        fh.write(
+            "import sqlite3\n"
+            "import sys\n"
+            "\n"
+            "import mlflow\n"
+            "\n"
+            "\n"
+            "def _readonly_store(*args, **kwargs):\n"
+            "    raise sqlite3.OperationalError(\n"
+            "        \"attempt to write a readonly database\")\n"
+            "\n"
+            "\n"
+            "# Simulate the tracking store turning read-only right before the\n"
+            "# final global metrics write (the failure mode seen in production).\n"
+            "mlflow.log_metrics = _readonly_store\n"
+            "\n"
+            "import model_experiment_hdf5 as cli\n"
+            "\n"
+            "cli.main()\n"
+        )
+    uri_bad = "sqlite:///" + os.path.join(root, "mlflow_bad.db").replace("\\", "/")
+    cmd = _directory_cli_cmd(dataset, os.path.join(root, "res_metrics_fail"),
+                             uri_bad, "smoke-resilience-logfail",
+                             os.path.join(root, "logs_bad"))
+    proc = subprocess.run([sys.executable, wrapper] + cmd[2:], cwd=REPO_ROOT,
+                          env=env, capture_output=True, text=True, timeout=1200)
+    check("resilience: run survives a failing log_metrics (exit 0)",
+          proc.returncode == 0,
+          f"rc={proc.returncode}\n--- stderr tail ---\n{proc.stderr[-1500:]}")
+    combined = proc.stdout + proc.stderr
+    check("resilience: failed metrics logging is a warning, not a crash",
+          "Failed to log global classification metrics" in combined)
+    joblibs, models = _find_result_files(os.path.join(root, "res_metrics_fail"))
+    check("resilience: metrics joblib survives the tracking failure",
+          len(joblibs) == 1, str(joblibs))
+    check("resilience: CSV and model survive the tracking failure",
+          len(models) == 1 and bool(joblibs)
+          and os.path.isfile(os.path.splitext(joblibs[0])[0] + ".csv"),
+          f"models={models}")
+    mlflow.set_tracking_uri(uri_bad)
+    client_bad = MlflowClient()
+    experiment = client_bad.get_experiment_by_name("smoke-directory-mode")
+    runs = client_bad.search_runs([experiment.experiment_id]) if experiment else []
+    check("resilience: run still FINISHED but stores no metrics",
+          bool(runs) and runs[0].info.status == "FINISHED"
+          and len(runs[0].data.metrics) == 0,
+          f"runs={len(runs)}")
+
+    # --- 6.5 CLI: unwritable store fails fast, before training -------------
+    cmd = _directory_cli_cmd(
+        dataset, os.path.join(root, "res_probe_fail"),
+        "sqlite:////proc/das-smoke-no-such-dir/mlflow.db",
+        "smoke-resilience-probe", os.path.join(root, "logs_probe"))
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=300)
+    combined = proc.stdout + proc.stderr
+    check("resilience: unwritable store fails fast (non-zero exit)",
+          proc.returncode != 0,
+          f"rc={proc.returncode}\n--- stderr tail ---\n{proc.stderr[-800:]}")
+    check("resilience: fail-fast message explains the problem",
+          "not writable" in combined and "ls -l" in combined)
+    joblibs, _models = _find_result_files(os.path.join(root, "res_probe_fail"))
+    check("resilience: no training and no results when the probe fails",
+          "Processing fold" not in combined and not joblibs)
+
+
 def main() -> int:
     root = tempfile.mkdtemp(prefix="das_directory_smoke_")
     print(f"Smoke workspace: {root}")
@@ -477,6 +706,7 @@ def main() -> int:
         test_folds(loaded)
         test_fail_loudly(dataset, root)
         test_end_to_end(dataset, root)
+        test_tracking_failure_resilience(dataset, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

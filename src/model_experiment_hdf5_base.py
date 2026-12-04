@@ -1,5 +1,7 @@
+import contextlib
 import os
 import random
+import sqlite3
 import numpy as np
 from typing import List, Optional, Sequence, Union, Literal, Tuple
 from datetime import datetime, time, timedelta
@@ -26,6 +28,122 @@ from data_splitter_hdf5 import (
 )
 
 from optional_import import optional_import
+
+
+class TrackingStoreNotWritableError(RuntimeError):
+    """The configured MLflow tracking store cannot accept writes.
+
+    Raised by the startup writability probe so a misconfigured or read-only
+    tracking store fails the experiment immediately, instead of hours later
+    when MLflow first tries to persist metrics at the end of a long CV run.
+    """
+
+
+@contextlib.contextmanager
+def _safe_mlflow_run(run_name: str):
+    """Drop-in replacement for ``with mlflow.start_run(run_name=...)``.
+
+    Behaves identically to the plain MLflow run context: the run is marked
+    FINISHED when the body completes, FAILED when the body raises.  The
+    difference is at close time -- if the tracking store refuses the final
+    status write (read-only SQLite database, unavailable server, ...), the
+    failure is logged as a warning instead of crashing an experiment whose
+    results have already been computed and saved locally.
+    """
+    run = mlflow.start_run(run_name=run_name)
+    body_failed = False
+    try:
+        yield run
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        try:
+            mlflow.end_run(status='FAILED' if body_failed else 'FINISHED')
+        except Exception as e:
+            logger.warning(
+                "Failed to close MLflow run (tracking store may be read-only or "
+                "unavailable); computed results are unaffected: %s", e
+            )
+
+
+def _probe_tracking_store_writable(tracking_uri) -> None:
+    """Fail fast when a *local* MLflow tracking store cannot accept writes.
+
+    MLflow usually only touches the tracking store when something is logged.
+    For a long CV run that can be hours after training started, so a store
+    that is read-only (wrong ownership, read-only remount, NFS hiccup, full
+    disk) survives the whole experiment and then crashes the final
+    ``log_metrics`` call.  This probe writes (and then rolls back / deletes)
+    a throwaway artifact at startup instead.
+
+    Only local stores can be probed: SQLite database files and MLflow file
+    stores (directories).  Remote stores (http/https/...) are skipped --
+    ``set_experiment``/``start_run`` validate those immediately anyway.
+    """
+    uri = (tracking_uri or "").strip()
+    if not uri:
+        return
+
+    if uri.startswith("sqlite:"):
+        # SQLAlchemy-style paths: sqlite:///relative.db and sqlite:////abs.db.
+        rest = uri[len("sqlite:///"):] if uri.startswith("sqlite:///") else ""
+        if not rest or rest.startswith("file:") or "?" in rest:
+            # In-memory or URI-parameter store: nothing sensible to probe.
+            logger.debug("Skipping tracking-store probe for sqlite URI: %s", uri)
+            return
+        db_path = rest
+        try:
+            conn = sqlite3.connect(db_path, timeout=60.0, isolation_level=None)
+            try:
+                # BEGIN IMMEDIATE takes the write lock; the create/drop/rollback
+                # leaves no trace but proves writes are possible.
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS _mlflow_writability_probe (x INTEGER)"
+                )
+                conn.execute("DROP TABLE IF EXISTS _mlflow_writability_probe")
+                conn.execute("ROLLBACK")
+            finally:
+                conn.close()
+        except Exception as e:
+            raise TrackingStoreNotWritableError(
+                f"MLflow SQLite tracking store is not writable: {db_path}\n"
+                f"  sqlite error: {e}\n"
+                f"  Check ownership/permissions (ls -l '{db_path}'), that its "
+                "directory is writable, available disk space (df -h), and that "
+                "the file is not on a read-only or NFS/shared mount. Avoid "
+                "running the pipeline under sudo, and prefer a writable "
+                "absolute path, e.g. --mlflow_tracking_uri "
+                "sqlite:////home/<user>/mlflow_tracking/mlflow.db"
+            ) from e
+        logger.info("MLflow tracking store writability probe passed: %s", uri)
+        return
+
+    if uri.startswith("file://"):
+        path = uri[len("file://"):]
+    elif "://" in uri:
+        # Remote tracking server: cannot probe writes locally.
+        logger.info("Skipping tracking-store probe for remote URI: %s", uri)
+        return
+    else:
+        path = uri  # plain local directory (e.g. ./mlruns)
+
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe_file = os.path.join(path, ".mlflow_writability_probe")
+        with open(probe_file, "w") as f:
+            f.write("probe")
+        os.unlink(probe_file)
+    except Exception as e:
+        raise TrackingStoreNotWritableError(
+            f"MLflow file tracking store is not writable: {path}\n"
+            f"  error: {e}\n"
+            "  Check ownership/permissions, available disk space (df -h), and "
+            "that the directory is not on a read-only or NFS/shared mount."
+        ) from e
+    logger.info("MLflow tracking store writability probe passed: %s", uri)
+
 
 class FoldTextSaver:
     """
@@ -1708,6 +1826,10 @@ class PipelineExecutorHDF5:
         else:
             logger.info("MLflow tracking URI not set, using default (local mlruns folder)")
 
+        # Fail fast (before any training) if the local tracking store cannot
+        # accept writes; see _probe_tracking_store_writable.
+        _probe_tracking_store_writable(mlflow.get_tracking_uri())
+
         mlflow.set_experiment(
             self.config.get('mlflow_experiment_name', 'Marlinks-NS-DAS-dataset')
         )
@@ -1730,7 +1852,7 @@ class PipelineExecutorHDF5:
         splitter = Splitter(X, y, datetimes)
         test_date_range = self.config['test_date_range']
 
-        with mlflow.start_run(run_name=run_name):
+        with _safe_mlflow_run(run_name):
             execution_id = self.config.get('execution_id')
             if execution_id:
                 mlflow.set_tag('execution_id', execution_id)
@@ -2013,7 +2135,13 @@ class PipelineExecutorHDF5:
                         if auc_values:
                             classification_metrics_to_log['avg_auc'] = float(np.mean(auc_values))
 
-                    mlflow.log_metrics(classification_metrics_to_log)
+                    try:
+                        mlflow.log_metrics(classification_metrics_to_log)
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to log global classification metrics to MLflow "
+                            "(computed results are unaffected): %s", e
+                        )
 
                     # Create and log confusion matrix visualization
                     try:
@@ -2160,11 +2288,23 @@ class PipelineExecutorHDF5:
                         regression_metrics_to_log['residual_kurtosis'] = float(np.mean([d.get('RESIDUAL_KURTOSIS', 0)
                                                                                          for d in metrics_aggregator.metrics]))
 
-                    mlflow.log_metrics(regression_metrics_to_log)
+                    try:
+                        mlflow.log_metrics(regression_metrics_to_log)
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to log regression metrics to MLflow "
+                            "(computed results are unaffected): %s", e
+                        )
                     if self.config.get('regression_evaluation_threshold') is not None:
-                        mlflow.log_metrics(mlflow_threshold_metrics(
-                            aggregated_metrics['regression_threshold_evaluation']
-                        ))
+                        try:
+                            mlflow.log_metrics(mlflow_threshold_metrics(
+                                aggregated_metrics['regression_threshold_evaluation']
+                            ))
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to log regression threshold metrics to MLflow "
+                                "(computed results are unaffected): %s", e
+                            )
 
                     # Create and log residual analysis plots
                     if all_y_true is not None and len(all_y_true) > 0:
@@ -2362,9 +2502,15 @@ class PipelineExecutorHDF5:
                             self.config.get('random_state', 42),
                         )
                     )
-                    mlflow.log_metrics(mlflow_threshold_metrics(
-                        aggregated_metrics['regression_threshold_evaluation']
-                    ))
+                    try:
+                        mlflow.log_metrics(mlflow_threshold_metrics(
+                            aggregated_metrics['regression_threshold_evaluation']
+                        ))
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to log regression threshold metrics to MLflow "
+                            "(computed results are unaffected): %s", e
+                        )
                 log_performance_results(
                     aggregated_metrics,
                     is_regression=self.is_regression,
@@ -2437,11 +2583,15 @@ class PipelineExecutorHDF5:
         else:
             logger.info("MLflow tracking URI not set, using default (local mlruns folder)")
 
+        # Fail fast (before any training) if the local tracking store cannot
+        # accept writes; see _probe_tracking_store_writable.
+        _probe_tracking_store_writable(mlflow.get_tracking_uri())
+
         mlflow.set_experiment(
             self.config.get('mlflow_experiment_name', 'Marlinks-NS-DAS-dataset')
         )
 
-        with mlflow.start_run(run_name=run_name):
+        with _safe_mlflow_run(run_name):
             execution_id = self.config.get('execution_id')
             if execution_id:
                 mlflow.set_tag('execution_id', execution_id)
@@ -2641,6 +2791,32 @@ class PipelineExecutorHDF5:
             if auc_result is not None:
                 aggregated_metrics['final_results']['auc'] = auc_result
 
+            # Persist results locally FIRST, before any further MLflow
+            # activity: a tracking-store failure must never cost the
+            # aggregated metrics of a completed run.
+            joblib_path = JoblibSaver.save(
+                file_path=self.config['joblib_save_file'],
+                data=aggregated_metrics,
+                metadata=self.config,
+                output_suffix=self.config.get('output_suffix', '')
+            )
+            CsvSaver.save(joblib_path, aggregated_metrics)
+            csv_path = os.path.splitext(joblib_path)[0] + '.csv'
+            logger.info("Results saved to %s", joblib_path)
+            logger.info("CSV report saved to %s", csv_path)
+
+            # Save the last trained model locally, mirroring the date-range
+            # mode (directory mode previously dropped the model entirely).
+            model_path = None
+            if 'model' in locals() and model is not None:
+                try:
+                    model_path = joblib_path.rsplit('.', 1)[0] + '_model.joblib'
+                    dump(model, model_path)
+                    logger.info("Trained model saved to %s", model_path)
+                except Exception as e:
+                    logger.warning("Failed to save trained model locally: %s", e)
+                    model_path = None
+
             log_performance_results(
                 aggregated_metrics,
                 is_regression=False,
@@ -2670,7 +2846,13 @@ class PipelineExecutorHDF5:
                 classification_metrics_to_log['global_auc'] = float(auc_result[0])
                 classification_metrics_to_log['global_auc_low_CI'] = float(auc_result[1][0])
                 classification_metrics_to_log['global_auc_high_CI'] = float(auc_result[1][1])
-            mlflow.log_metrics(classification_metrics_to_log)
+            try:
+                mlflow.log_metrics(classification_metrics_to_log)
+            except Exception as e:
+                logger.warning(
+                    "Failed to log global classification metrics to MLflow "
+                    "(results are saved locally): %s", e
+                )
 
             # Per-fold metrics plot (same helper as date-range mode).
             try:
@@ -2687,18 +2869,13 @@ class PipelineExecutorHDF5:
             except Exception as e:
                 logger.warning(f"Failed to create per-day metrics plot: {e}")
 
-            joblib_path = JoblibSaver.save(
-                file_path=self.config['joblib_save_file'],
-                data=aggregated_metrics,
-                metadata=self.config,
-                output_suffix=self.config.get('output_suffix', '')
-            )
-            CsvSaver.save(joblib_path, aggregated_metrics)
-            csv_path = os.path.splitext(joblib_path)[0] + '.csv'
             try:
                 mlflow.log_artifact(joblib_path, artifact_path="results")
                 if os.path.exists(csv_path):
                     mlflow.log_artifact(csv_path, artifact_path="results")
+                if model_path and os.path.exists(model_path):
+                    mlflow.log_artifact(model_path, artifact_path="model")
+                logger.info("Results artifacts logged to MLflow")
             except Exception as e:
                 logger.warning("Failed to log result artifacts to MLflow: %s", e)
             self.log_completion_instructions(joblib_path, csv_path)

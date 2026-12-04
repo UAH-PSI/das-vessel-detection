@@ -798,6 +798,45 @@ values (the ~1e-39 lower tail) clamp at the 1e-23 epsilon. The documented
 reducer's `log(max(x, 1e-23))` floor only touches the extreme tail. Both files
 share the day 2026-09-16, so folds cannot be built from these samples alone.
 
+### 16.5 Tracking-store resilience
+
+Long CV runs only touch the MLflow tracking store at the very end (per-fold
+results go to the console/log), so a tracking database that is read-only, on a
+full disk, or on a flaky NFS mount used to crash the run *after* hours of
+training — and, because the local `metrics.joblib`/`metrics.csv` were written
+*after* the MLflow logging call, the results were lost too. The pipeline now
+protects results at three levels:
+
+1. **Fail-fast probe.** Before any training starts, local tracking stores
+   (SQLite databases and `mlruns` file stores — including the default
+   `./mlruns`) are write-tested with a throwaway transaction. An unwritable
+   store aborts the run immediately with `TrackingStoreNotWritableError` and
+   actionable guidance. Remote (`http(s)://`) stores cannot be probed locally;
+   `set_experiment`/`start_run` fail fast on those anyway.
+2. **Save local results first.** In directory mode the aggregated metrics
+   (`metrics.joblib`, `metrics.csv`) and the last trained model
+   (`<metrics-name>_model.joblib`, mirroring the date-range mode) are written
+   to disk *before* any global MLflow logging happens.
+3. **Guarded tracking.** Every remaining MLflow logging call (`log_metrics`,
+   artifact uploads, plots) is wrapped so a store failure is logged as a
+   warning instead of raising, and the run-context close (`end_run`) survives a
+   read-only store — the experiment completes with its results on disk even if
+   the tracking store never receives the final numbers.
+
+Practical guidance for `--mlflow_tracking_uri`:
+
+- Prefer a writable **absolute** path, e.g.
+  `sqlite:////home/<user>/mlflow_tracking/mlflow.db`.
+- Keep the store off NFS/shared mounts and out of directories touched by
+  `sudo` runs (root-owned `mlflow.db` breaks later non-sudo runs).
+- For very long runs a plain file store (`--mlflow_tracking_uri ./mlruns` or
+  an absolute path) avoids SQLite lock/permission issues entirely.
+- If a run still dies on a tracking error, check `ls -l <db>`, `df -h`, and
+  the execution log — the local results may already be saved.
+
+The behaviour is covered by `scripts/smoke_directory_mode.py` section 6
+(writability probe, save-first ordering, guarded logging, fail-fast CLI exit).
+
 ## 17. Unused command-line arguments
 
 The active pipeline accepts the following compatibility arguments but does not use them. Supplying them has no effect on execution or persisted artifact naming:
