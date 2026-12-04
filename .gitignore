@@ -200,3 +200,9 @@ cython_debug/
 /README-public.md
 /README-public.pdf
 /README.md.alt
+
+# Scratch outputs from local experiment runs (MLflow file-store artifacts,
+# default SQLite backend DB, and CLI execution logs)
+mlruns/
+mlflow.db
+logs/
