@@ -41,6 +41,7 @@ sys.path.insert(0, SRC_DIR)
 
 from directory_data_loader import (  # noqa: E402
     DEFAULT_SCALE_FACTOR,
+    LABELED_DEFAULT_SCALE_FACTOR,
     DirectoryDataSourceError,
     build_leave_one_day_folds,
     check_fold_leakage,
@@ -717,9 +718,11 @@ def make_labeled_dataset(root: str) -> dict:
     data_dir = os.path.join(root, "labeled")
     os.makedirs(data_dir, exist_ok=True)
     rng = np.random.RandomState(99)
+    # Physical-scale linear power (already sensitivity-corrected). Labeled
+    # mode defaults to scale_factor=1; 3e-30 values would epsilon-collapse.
     plan = {
-        "feat_mixed_20260928_data.h5": (12, 4e-30, True),
-        "feat_mixed_20260929_data.h5": (10, 3e-30, False),
+        "feat_mixed_20260928_data.h5": (12, 4e-16, True),
+        "feat_mixed_20260929_data.h5": (10, 3e-16, False),
     }
     manifest = {}
     for fname, (n_windows, base, with_dt) in plan.items():
@@ -744,7 +747,6 @@ def test_labeled_loader(dataset: dict) -> dict:
     print("\n[7] Labeled --data_dir: per-window y, optional datetime")
     loaded = load_labeled_directory_dataset(
         dataset["data_dir"],
-        scale_factor=DEFAULT_SCALE_FACTOR,
         expected_channels=N_CHANNELS,
         expected_points=N_POINTS,
     )
@@ -756,6 +758,17 @@ def test_labeled_loader(dataset: dict) -> dict:
           loaded["X"].shape[1] == N_CHANNELS and loaded["X"].shape[2] == N_POINTS)
     check("labeled dataset contains both classes",
           set(np.unique(y).tolist()) == {0, 1})
+    check("labeled default scale_factor is 1",
+          LABELED_DEFAULT_SCALE_FACTOR == 1.0)
+    # Default must not re-apply SENSITIVITY**2: loaded X equals stored X.
+    unscaled_ok = True
+    for fname, meta in dataset["manifest"].items():
+        with h5py.File(meta["path"], "r") as handle:
+            raw = np.asarray(handle["X"][...], dtype=np.float64)
+        got = loaded["X"][np.array([os.path.basename(s) == fname for s in src])]
+        if got.shape != raw.shape or not np.allclose(got, raw, rtol=0, atol=0):
+            unscaled_ok = False
+    check("labeled default does not multiply by SENSITIVITY**2", unscaled_ok)
 
     # Per-window labels match the stored Vessel/Noise strings.
     mismatch = 0
@@ -805,7 +818,9 @@ def test_labeled_fail_loudly(root: str) -> None:
     rng = np.random.RandomState(1)
 
     def _power(n):
-        return np.abs(3e-30 * (1 + 0.1 * rng.standard_normal((n, N_CHANNELS, N_POINTS)))) + 1e-33
+        # Physical-scale linear power so labeled default scale_factor=1 does not
+        # epsilon-collapse before the y/datetime checks run.
+        return np.abs(3e-16 * (1 + 0.1 * rng.standard_normal((n, N_CHANNELS, N_POINTS)))) + 1e-33
 
     # Missing y.
     bad = os.path.join(root, "labeled_missing_y")
@@ -912,7 +927,6 @@ def test_labeled_cli(dataset: dict, root: str) -> None:
         sys.executable, cli,
         "--use_directory_mode", "true",
         "--data_dir", dataset["data_dir"],
-        "--scale_factor", str(DEFAULT_SCALE_FACTOR),
         "--expected_channels", str(N_CHANNELS),
         "--expected_points", str(N_POINTS),
         "--model_file", model,

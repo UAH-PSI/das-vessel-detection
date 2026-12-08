@@ -52,7 +52,8 @@ def main() -> int:
                         help="Mixed-class directory (each file has X + y). Mutually exclusive with --vessel_dir/--noise_dir.")
     parser.add_argument("--vessel_dir", type=str, default=None)
     parser.add_argument("--noise_dir", type=str, default=None)
-    parser.add_argument("--scale_factor", type=float, default=DEFAULT_SCALE_FACTOR)
+    parser.add_argument("--scale_factor", type=float, default=None,
+                        help="LINEAR power multiplier. Default: 1 for --data_dir, SENSITIVITY**2 for vessel/noise dirs.")
     parser.add_argument("--expected_channels", type=int, default=None)
     parser.add_argument("--expected_points", type=int, default=None)
     parser.add_argument("--n_seconds", type=int, default=50)
@@ -66,6 +67,8 @@ def main() -> int:
     if not labeled_mode:
         args.vessel_dir = args.vessel_dir or os.path.join("data", "vessel")
         args.noise_dir = args.noise_dir or os.path.join("data", "noise")
+    if args.scale_factor is None:
+        args.scale_factor = 1.0 if labeled_mode else DEFAULT_SCALE_FACTOR
 
     failures: list[str] = []
     findings: list[str] = []

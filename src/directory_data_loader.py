@@ -23,12 +23,15 @@ Two mutually exclusive layouts (mirrors the Marlinks-style DAS feature extract):
   dataset is used when present and 1:1 with the windows; otherwise timestamps
   are synthesized exactly as in the split-directory layout.
 
-* The `X` values are LINEAR power divided by the DAS sensitivity during
+* Split-directory `X` is LINEAR power divided by the DAS sensitivity during
   extraction (e.g. amplitude / 9112677.961649183 rad/(m*strain)), so the stored
   power is sensitivity^2 too small.  `--scale_factor` is multiplied into the
   linear power (in float64) before the dB reduction so that `10*log10(power)`
-  lands in the expected range (roughly -180 .. -140 dB).  The default mirrors
-  `SENSITIVITY**2 = 9112677.961649183**2`.
+  lands in the expected range (roughly -180 .. -140 dB).  The default for
+  `--vessel_dir` / `--noise_dir` is `SENSITIVITY**2 = 9112677.961649183**2`.
+* Labeled-directory `X` is already sensitivity-corrected linear power.  The
+  default `--scale_factor` is `1` (no multiply).  Pass `--scale_factor` only if
+  a labeled extract still divided by sensitivity.
 * When timestamps are synthesized, within one file the windows are treated as
   one continuous recording spaced `--instance_stride_seconds` apart, starting at
   `--synthetic_base_time`.  Real ROI boundaries are NOT stored in the files, so
@@ -66,6 +69,8 @@ logger = logging.getLogger(__name__)
 # SENSITIVITY (rad/(m*strain)).  Stored linear power is therefore too small by
 # SENSITIVITY**2; multiplying by that factor restores physical linear power.
 DEFAULT_SCALE_FACTOR = 9112677.961649183 ** 2
+# Labeled --data_dir extracts already restore sensitivity; do not re-apply it.
+LABELED_DEFAULT_SCALE_FACTOR = 1.0
 
 DATASET_KEY = "X"
 LABEL_KEY = "y"
@@ -365,7 +370,10 @@ def _validate_and_scale_window(
         )
 
     # Sensitivity^2 correction on LINEAR power, in float64, before any dB/log work.
-    scaled = data.astype(np.float64, copy=True) * np.float64(scale_factor)
+    # scale_factor == 1 is a no-op (labeled extracts already restored sensitivity).
+    scaled = data.astype(np.float64, copy=True)
+    if float(scale_factor) != 1.0:
+        scaled *= np.float64(scale_factor)
     if not np.all(np.isfinite(scaled)):
         non_finite = int(np.count_nonzero(~np.isfinite(scaled)))
         raise DirectoryDataSourceError(
@@ -624,7 +632,7 @@ def load_directory_dataset(
 
 def load_labeled_directory_dataset(
     data_dir: str,
-    scale_factor: float = DEFAULT_SCALE_FACTOR,
+    scale_factor: float = LABELED_DEFAULT_SCALE_FACTOR,
     expected_channels: Optional[int] = None,
     expected_points: Optional[int] = None,
     instance_stride_seconds: int = 10,
@@ -639,8 +647,18 @@ def load_labeled_directory_dataset(
     are synthesized with the same 10 s / unique-range rule as split-directory
     mode.  Fold days still come from the ``YYYYMMDD`` in the file name.
 
+    ``scale_factor`` defaults to 1 (no sensitivity correction).  The labeled
+    extract already stores physical linear power; pass a factor only if it
+    still divided by sensitivity.
+
     Returns the same dict as :func:`load_directory_dataset`.
     """
+    logger.info(
+        "Labeled directory scale_factor=%s (%s)",
+        scale_factor,
+        "no sensitivity correction" if float(scale_factor) == 1.0
+        else "sensitivity correction applied",
+    )
     base_time = _validated_loader_settings(
         scale_factor, instance_stride_seconds, synthetic_base_time
     )

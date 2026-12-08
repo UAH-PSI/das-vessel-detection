@@ -843,8 +843,9 @@ The behaviour is covered by `scripts/smoke_directory_mode.py` section 6
 
 When each recording day is already one HDF5 file that mixes vessel and noise
 windows, pass that folder instead of `--vessel_dir` / `--noise_dir`. This layout
-is additive: the reducer, leave-one-day-out folds, scale factor, 500-channel
-contract, evaluation, and reporting are unchanged.
+is additive: the reducer, leave-one-day-out folds, 500-channel contract,
+evaluation, and reporting are unchanged. Sensitivity² scaling is **not**
+applied by default (the labeled extract already stores physical linear power).
 
 * `--data_dir` contains HDF5 files. Each file is one date (the first `YYYYMMDD`
   in the file name). Several files may still share a day; they form one fold.
@@ -861,16 +862,17 @@ contract, evaluation, and reporting are unchanged.
   with synthesized ones inside the same file.
 * `--data_dir` cannot be combined with `--vessel_dir` / `--noise_dir` or
   `--h5_path`. Binary classification only.
-* Sensitivity² scaling, `--expected_channels` / `--expected_points`, per-file
-  reduction, and leave-one-day-out folds work as in the two-directory mode.
-  Because a file may mix classes, a 50-second instance can span vessel and
-  noise windows; the reducer's existing mid-target / majority rule applies.
+* `--scale_factor` defaults to `1` (no multiply). Pass it only if a labeled
+  extract still divided amplitude by DAS sensitivity. `--expected_channels` /
+  `--expected_points`, per-file reduction, and leave-one-day-out folds work as
+  in the two-directory mode. Because a file may mix classes, a 50-second
+  instance can span vessel and noise windows; the reducer's existing mid-target
+  / majority rule applies.
 
 ```bash
 python src/model_experiment_hdf5.py \
   --use_directory_mode true \
   --data_dir /data/das_features/by_day \
-  --scale_factor 83040899632726.72 \
   --expected_channels 500 \
   --expected_points 100 \
   --model_file models/baseline_xgb_classification_model.py \

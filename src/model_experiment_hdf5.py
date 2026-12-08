@@ -154,7 +154,7 @@ def parse_args():
     parser.add_argument('--data_dir', type=str, default=None, help="[directory mode] Directory of mixed-class feature HDF5 files; each file is one date and must contain 'X' plus per-window 'y' labels ('Vessel'/'Noise'). Optional 'datetime' (or 'datetimes') is used when present; otherwise timestamps are synthesized")
     parser.add_argument('--vessel_dir', type=str, default=None, help="[directory mode] Directory containing vessel-class feature HDF5 files (all windows are class 1)")
     parser.add_argument('--noise_dir', type=str, default=None, help="[directory mode] Directory containing noise-class feature HDF5 files (all windows are class 0)")
-    parser.add_argument('--scale_factor', type=float, default=9112677.961649183 ** 2, help="[directory mode] Multiplier applied to the stored LINEAR power to undo the sensitivity division done during extraction (default: 9112677.961649183**2)")
+    parser.add_argument('--scale_factor', type=float, default=None, help="[directory mode] Multiplier applied to stored LINEAR power. Default: 1 for --data_dir (extract already sensitivity-corrected); 9112677.961649183**2 for --vessel_dir/--noise_dir")
     parser.add_argument('--expected_channels', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many channels (e.g. 500)")
     parser.add_argument('--expected_points', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many points per window (e.g. 100)")
     parser.add_argument('--instance_stride_seconds', type=int, default=10, help="[directory mode] Spacing between synthesized timestamps of consecutive windows inside one file")
@@ -406,6 +406,10 @@ def parse_args():
         else:
             parser.error('--use_directory_mode true requires --data_dir (mixed-class files '
                          "with a per-window y dataset) or both --vessel_dir and --noise_dir.")
+        if args.scale_factor is None:
+            # Labeled extracts already restore sensitivity; the two-directory
+            # Marlinks-style extract still needs SENSITIVITY**2.
+            args.scale_factor = 1.0 if has_data_dir else 9112677.961649183 ** 2
         if args.is_regression == "true":
             parser.error('--use_directory_mode true supports binary classification only; '
                          '--is_regression must be false.')
@@ -435,7 +439,7 @@ def parse_args():
             parser.error('--synthetic_base_time is only meaningful with --use_directory_mode true.')
         if args.instance_stride_seconds != 10:
             parser.error('--instance_stride_seconds is only meaningful with --use_directory_mode true.')
-        if args.scale_factor != 9112677.961649183 ** 2:
+        if args.scale_factor is not None:
             parser.error('--scale_factor is only meaningful with --use_directory_mode true.')
 
     # Require both target_file and target_key if one is provided
@@ -567,7 +571,10 @@ def main():
         data_dir = config.get('data_dir')
         try:
             if data_dir:
-                logger.info("Step 1: Load labeled directory dataset (data_dir=%s)", data_dir)
+                logger.info(
+                    "Step 1: Load labeled directory dataset (data_dir=%s, scale_factor=%s)",
+                    data_dir, config['scale_factor'],
+                )
                 directory_dataset = load_labeled_directory_dataset(
                     data_dir=data_dir,
                     scale_factor=config['scale_factor'],
