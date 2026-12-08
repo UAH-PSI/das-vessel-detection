@@ -15,6 +15,8 @@ Exit codes:
 Usage:
     python scripts/validate_directory_data.py \
         --vessel_dir data/vessel --noise_dir data/noise
+
+    python scripts/validate_directory_data.py --data_dir data/by_day
 """
 
 from __future__ import annotations
@@ -33,10 +35,12 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 from directory_data_loader import (  # noqa: E402
     DATASET_KEY,
     DEFAULT_SCALE_FACTOR,
+    LABEL_KEY,
     DirectoryDataSourceError,
     build_leave_one_day_folds,
     find_data_files,
     load_directory_dataset,
+    load_labeled_directory_dataset,
 )
 
 EPS = 1e-23
@@ -44,15 +48,27 @@ EPS = 1e-23
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--vessel_dir", type=str, default=os.path.join("data", "vessel"))
-    parser.add_argument("--noise_dir", type=str, default=os.path.join("data", "noise"))
-    parser.add_argument("--scale_factor", type=float, default=DEFAULT_SCALE_FACTOR)
+    parser.add_argument("--data_dir", type=str, default=None,
+                        help="Mixed-class directory (each file has X + y). Mutually exclusive with --vessel_dir/--noise_dir.")
+    parser.add_argument("--vessel_dir", type=str, default=None)
+    parser.add_argument("--noise_dir", type=str, default=None)
+    parser.add_argument("--scale_factor", type=float, default=None,
+                        help="LINEAR power multiplier. Default: 1 for --data_dir, SENSITIVITY**2 for vessel/noise dirs.")
     parser.add_argument("--expected_channels", type=int, default=None)
     parser.add_argument("--expected_points", type=int, default=None)
     parser.add_argument("--n_seconds", type=int, default=50)
     parser.add_argument("--n_overlapping_seconds", type=int, default=-10)
     parser.add_argument("--average_signals", type=str, default="channel")
     args = parser.parse_args()
+
+    if args.data_dir and (args.vessel_dir or args.noise_dir):
+        parser.error("--data_dir cannot be combined with --vessel_dir/--noise_dir")
+    labeled_mode = bool(args.data_dir)
+    if not labeled_mode:
+        args.vessel_dir = args.vessel_dir or os.path.join("data", "vessel")
+        args.noise_dir = args.noise_dir or os.path.join("data", "noise")
+    if args.scale_factor is None:
+        args.scale_factor = 1.0 if labeled_mode else DEFAULT_SCALE_FACTOR
 
     failures: list[str] = []
     findings: list[str] = []
@@ -61,7 +77,11 @@ def main() -> int:
     print("=" * 72)
     print("[1] Raw file inventory")
     all_files = []
-    for directory, label in ((args.vessel_dir, 1), (args.noise_dir, 0)):
+    if labeled_mode:
+        inventory = [(args.data_dir, None)]
+    else:
+        inventory = ((args.vessel_dir, 1), (args.noise_dir, 0))
+    for directory, label in inventory:
         try:
             files = find_data_files(directory)
         except DirectoryDataSourceError as exc:
@@ -75,10 +95,16 @@ def main() -> int:
                     shape, dtype = ds.shape, ds.dtype
                 else:
                     shape, dtype = None, None
+                has_y = LABEL_KEY in handle
+                has_dt = "datetime" in handle or "datetimes" in handle
             print(f"  {path}")
             print(f"      keys={keys}  '{DATASET_KEY}': shape={shape} dtype={dtype}")
             if DATASET_KEY not in keys:
                 failures.append(f"{path}: missing '{DATASET_KEY}' (has {keys})")
+            if labeled_mode and not has_y:
+                failures.append(f"{path}: missing '{LABEL_KEY}'")
+            if labeled_mode and not has_dt:
+                findings.append(f"{os.path.basename(path)}: no datetime/datetimes (timestamps will be synthesized)")
             all_files.append((path, label, shape, dtype))
 
     dtypes = {str(d) for _, _, _, d in all_files if d is not None}
@@ -93,13 +119,21 @@ def main() -> int:
     print("=" * 72)
     print("[2] Loader validation (sensitivity^2 scaling, labels, variance, segments)")
     try:
-        loaded = load_directory_dataset(
-            args.vessel_dir,
-            args.noise_dir,
-            scale_factor=args.scale_factor,
-            expected_channels=args.expected_channels,
-            expected_points=args.expected_points,
-        )
+        if labeled_mode:
+            loaded = load_labeled_directory_dataset(
+                args.data_dir,
+                scale_factor=args.scale_factor,
+                expected_channels=args.expected_channels,
+                expected_points=args.expected_points,
+            )
+        else:
+            loaded = load_directory_dataset(
+                args.vessel_dir,
+                args.noise_dir,
+                scale_factor=args.scale_factor,
+                expected_channels=args.expected_channels,
+                expected_points=args.expected_points,
+            )
     except DirectoryDataSourceError as exc:
         print(f"  FAIL: {exc}")
         return 1
@@ -123,17 +157,26 @@ def main() -> int:
         )
     if np.any(per_window_var <= 0):
         failures.append("at least one window has zero variance after log scaling")
-    # labels match directories
-    bad = 0
-    for record in loaded["file_records"]:
-        want = record["label"]
-        idx = [i for i, s in enumerate(loaded["source_file"]) if s == record["source"]]
-        if any(int(y[i]) != want for i in idx):
-            bad += 1
-    if bad:
-        failures.append(f"{bad} file(s) whose labels do not match their directory")
+    if labeled_mode:
+        n_file_dt = sum(1 for r in loaded["file_records"] if r.get("datetime_source") == "file")
+        print(f"  labeled directory: timestamps from file={n_file_dt}  synthesized="
+              f"{len(loaded['file_records']) - n_file_dt}")
+        for record in loaded["file_records"]:
+            print(f"    {os.path.basename(record['source'])}: "
+                  f"vessel={record.get('n_vessel')} noise={record.get('n_noise')} "
+                  f"timestamps={record.get('datetime_source')}")
     else:
-        print("  labels match directories: OK")
+        # labels match directories
+        bad = 0
+        for record in loaded["file_records"]:
+            want = record["label"]
+            idx = [i for i, s in enumerate(loaded["source_file"]) if s == record["source"]]
+            if any(int(y[i]) != want for i in idx):
+                bad += 1
+        if bad:
+            failures.append(f"{bad} file(s) whose labels do not match their directory")
+        else:
+            print("  labels match directories: OK")
     seg_count = len(set(loaded["segment_id"]))
     print(f"  segments: {seg_count} (files={len(loaded['file_records'])}; "
           f"roi_ids present: {any(r.get('roi_ids') is not None for r in loaded['file_records'])})")
@@ -160,8 +203,11 @@ def main() -> int:
         _, y_red, _ = reducer.reduce_triplets()
         total_instances += len(y_red)
         src = os.path.basename(loaded["source_file"][idx[0]])
+        n_vessel = int((y[idx] == 1).sum())
+        n_noise = int((y[idx] == 0).sum())
         per_file.append((src, int(y[idx[0]]), len(idx), len(y_red)))
-        print(f"  {src}: class={int(y[idx[0]])}  windows={len(idx)} -> instances={len(y_red)}")
+        print(f"  {src}: vessel={n_vessel} noise={n_noise}  "
+              f"windows={len(idx)} -> instances={len(y_red)}")
     if total_instances == 0:
         failures.append("no complete instance could be formed in any file")
     print(f"  total instances: {total_instances}")

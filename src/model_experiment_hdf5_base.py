@@ -2606,7 +2606,10 @@ class PipelineExecutorHDF5:
             if file_records:
                 params_to_log['source_files'] = [
                     {'file': rec['source'], 'day': rec['day'], 'label': rec['label'],
-                     'n_windows': rec['n_windows']}
+                     'n_windows': rec['n_windows'],
+                     'n_vessel': rec.get('n_vessel'),
+                     'n_noise': rec.get('n_noise'),
+                     'datetime_source': rec.get('datetime_source', 'synthetic')}
                     for rec in file_records
                 ]
             mlflow.log_params(params_to_log)

@@ -150,10 +150,11 @@ def parse_args():
     parser.add_argument('--model_file', type=str, required=True, help="Path to Python script with a `load_model` function")
 
     # Directory-based binary vessel/noise mode (additive data source)
-    parser.add_argument('--use_directory_mode', type=str, default="false", choices=["true", "false"], help="Build the dataset from vessel/noise directories of feature HDF5 files instead of a single --h5_path file (binary classification only)")
+    parser.add_argument('--use_directory_mode', type=str, default="false", choices=["true", "false"], help="Build the dataset from directories of feature HDF5 files instead of a single --h5_path file (binary classification only). Use --data_dir for mixed-class files with a per-window y, or --vessel_dir and --noise_dir for class-separated files")
+    parser.add_argument('--data_dir', type=str, default=None, help="[directory mode] Directory of mixed-class feature HDF5 files; each file is one date and must contain 'X' plus per-window 'y' labels ('Vessel'/'Noise'). Optional 'datetime' (or 'datetimes') is used when present; otherwise timestamps are synthesized")
     parser.add_argument('--vessel_dir', type=str, default=None, help="[directory mode] Directory containing vessel-class feature HDF5 files (all windows are class 1)")
     parser.add_argument('--noise_dir', type=str, default=None, help="[directory mode] Directory containing noise-class feature HDF5 files (all windows are class 0)")
-    parser.add_argument('--scale_factor', type=float, default=9112677.961649183 ** 2, help="[directory mode] Multiplier applied to the stored LINEAR power to undo the sensitivity division done during extraction (default: 9112677.961649183**2)")
+    parser.add_argument('--scale_factor', type=float, default=None, help="[directory mode] Multiplier applied to stored LINEAR power. Default: 1 for --data_dir (extract already sensitivity-corrected); 9112677.961649183**2 for --vessel_dir/--noise_dir")
     parser.add_argument('--expected_channels', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many channels (e.g. 500)")
     parser.add_argument('--expected_points', type=int, default=None, help="[directory mode] Fail loudly unless 'features' has this many points per window (e.g. 100)")
     parser.add_argument('--instance_stride_seconds', type=int, default=10, help="[directory mode] Spacing between synthesized timestamps of consecutive windows inside one file")
@@ -391,9 +392,24 @@ def parse_args():
     if args.use_directory_mode == "true":
         if args.h5_path is not None:
             parser.error('--use_directory_mode true cannot be combined with --h5_path; '
-                         'the dataset comes from --vessel_dir/--noise_dir.')
-        if not args.vessel_dir or not args.noise_dir:
-            parser.error('--use_directory_mode true requires both --vessel_dir and --noise_dir.')
+                         'the dataset comes from --data_dir or --vessel_dir/--noise_dir.')
+        has_data_dir = bool(args.data_dir)
+        has_vessel = bool(args.vessel_dir)
+        has_noise = bool(args.noise_dir)
+        if has_data_dir and (has_vessel or has_noise):
+            parser.error('--data_dir cannot be combined with --vessel_dir/--noise_dir; '
+                         'use either a single labeled directory or the two class directories.')
+        if has_data_dir:
+            pass  # labeled mixed-class directory
+        elif has_vessel and has_noise:
+            pass  # split vessel/noise directories
+        else:
+            parser.error('--use_directory_mode true requires --data_dir (mixed-class files '
+                         "with a per-window y dataset) or both --vessel_dir and --noise_dir.")
+        if args.scale_factor is None:
+            # Labeled extracts already restore sensitivity; the two-directory
+            # Marlinks-style extract still needs SENSITIVITY**2.
+            args.scale_factor = 1.0 if has_data_dir else 9112677.961649183 ** 2
         if args.is_regression == "true":
             parser.error('--use_directory_mode true supports binary classification only; '
                          '--is_regression must be false.')
@@ -409,6 +425,7 @@ def parse_args():
         directory_only_opts = {
             'vessel_dir': args.vessel_dir,
             'noise_dir': args.noise_dir,
+            'data_dir': args.data_dir,
             'cv_mode': args.cv_mode,
             'cv_n_splits': args.cv_n_splits,
         }
@@ -422,7 +439,7 @@ def parse_args():
             parser.error('--synthetic_base_time is only meaningful with --use_directory_mode true.')
         if args.instance_stride_seconds != 10:
             parser.error('--instance_stride_seconds is only meaningful with --use_directory_mode true.')
-        if args.scale_factor != 9112677.961649183 ** 2:
+        if args.scale_factor is not None:
             parser.error('--scale_factor is only meaningful with --use_directory_mode true.')
 
     # Require both target_file and target_key if one is provided
@@ -467,8 +484,12 @@ def main():
 
     # Log start and configuration
     if args.use_directory_mode == "true":
-        logger.info("Starting HDF5 pipeline in DIRECTORY mode (vessel=%s, noise=%s)",
-                    args.vessel_dir, args.noise_dir)
+        if args.data_dir:
+            logger.info("Starting HDF5 pipeline in LABELED DIRECTORY mode (data_dir=%s)",
+                        args.data_dir)
+        else:
+            logger.info("Starting HDF5 pipeline in DIRECTORY mode (vessel=%s, noise=%s)",
+                        args.vessel_dir, args.noise_dir)
     else:
         logger.info("Starting HDF5 pipeline for %s", args.h5_path)
     logger.debug("Config: %s", json.dumps(vars(args), indent=2, default=str))
@@ -501,14 +522,14 @@ def main():
     # Normalize classification thresholds and retain the legacy internal key.
     if config.get('use_directory_mode'):
         # Directory mode has no distance targets: labels come from the
-        # vessel/noise directories and the threshold is never applied to them.
-        # The value is retained only so downstream reporting sees the same
-        # metadata schema as threshold-based runs.
+        # vessel/noise directories or from per-window 'y', and the threshold
+        # is never applied to them.  The value is retained only so downstream
+        # reporting sees the same metadata schema as threshold-based runs.
         config['classification_thresholds'] = config.get('classification_thresholds') or [1000]
         logger.info(
             "Directory mode: classification threshold %s is recorded for metadata "
-            "compatibility only; labels come from the vessel/noise directories and "
-            "the threshold is not applied.",
+            "compatibility only; labels come from the directories or per-window y "
+            "and the threshold is not applied.",
             config['classification_thresholds'],
         )
     elif config.get('classification_thresholds') is None:
@@ -536,29 +557,46 @@ def main():
 
     if config.get('use_directory_mode'):
         # Directory mode: labels come from the vessel/noise directories (1 =
-        # vessel, 0 = noise) and the reducer runs per source segment inside the
-        # executor (never across file boundaries), so the single-file
-        # load/threshold/reduce path below is skipped entirely.  The directory
-        # labels are already the classification targets; --classification_thresholds
-        # is recorded but never applied to them.
-        logger.info(
-            "Step 1: Load directory-based dataset (vessel=%s, noise=%s)",
-            config['vessel_dir'], config['noise_dir'],
-        )
+        # vessel, 0 = noise) or from per-window 'y' in --data_dir files, and
+        # the reducer runs per source segment inside the executor (never across
+        # file boundaries), so the single-file load/threshold/reduce path below
+        # is skipped entirely.  The directory labels are already the
+        # classification targets; --classification_thresholds is recorded but
+        # never applied to them.
         from directory_data_loader import (
             DirectoryDataSourceError,
             load_directory_dataset,
+            load_labeled_directory_dataset,
         )
+        data_dir = config.get('data_dir')
         try:
-            directory_dataset = load_directory_dataset(
-                vessel_dir=config['vessel_dir'],
-                noise_dir=config['noise_dir'],
-                scale_factor=config['scale_factor'],
-                expected_channels=config.get('expected_channels'),
-                expected_points=config.get('expected_points'),
-                instance_stride_seconds=config.get('instance_stride_seconds', 10),
-                synthetic_base_time=config.get('synthetic_base_time', "2026-01-01T00:00:00"),
-            )
+            if data_dir:
+                logger.info(
+                    "Step 1: Load labeled directory dataset (data_dir=%s, scale_factor=%s)",
+                    data_dir, config['scale_factor'],
+                )
+                directory_dataset = load_labeled_directory_dataset(
+                    data_dir=data_dir,
+                    scale_factor=config['scale_factor'],
+                    expected_channels=config.get('expected_channels'),
+                    expected_points=config.get('expected_points'),
+                    instance_stride_seconds=config.get('instance_stride_seconds', 10),
+                    synthetic_base_time=config.get('synthetic_base_time', "2026-01-01T00:00:00"),
+                )
+            else:
+                logger.info(
+                    "Step 1: Load directory-based dataset (vessel=%s, noise=%s)",
+                    config['vessel_dir'], config['noise_dir'],
+                )
+                directory_dataset = load_directory_dataset(
+                    vessel_dir=config['vessel_dir'],
+                    noise_dir=config['noise_dir'],
+                    scale_factor=config['scale_factor'],
+                    expected_channels=config.get('expected_channels'),
+                    expected_points=config.get('expected_points'),
+                    instance_stride_seconds=config.get('instance_stride_seconds', 10),
+                    synthetic_base_time=config.get('synthetic_base_time', "2026-01-01T00:00:00"),
+                )
         except Exception as e:
             logger.error("Failed to load directory-based dataset: %s", e)
             raise SystemExit(1) from e
@@ -581,10 +619,13 @@ def main():
         except TrackingStoreNotWritableError as e:
             logger.error("MLflow tracking store is not writable: %s", e)
             raise SystemExit(1) from e
-        logger.info(
-            "HDF5 pipeline execution complete for directories (%s, %s)",
-            config['vessel_dir'], config['noise_dir'],
-        )
+        if data_dir:
+            logger.info("HDF5 pipeline execution complete for labeled directory %s", data_dir)
+        else:
+            logger.info(
+                "HDF5 pipeline execution complete for directories (%s, %s)",
+                config['vessel_dir'], config['noise_dir'],
+            )
         return
     else:
         logger.info("Step 1: Load HDF5 data from %s", config['h5_path'])
