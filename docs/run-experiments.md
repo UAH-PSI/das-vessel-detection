@@ -664,10 +664,12 @@ Replace these descriptions with the exact metadata from the retained Joblib. Thi
 
 ## 16. Directory-based binary vessel/noise mode
 
-The pipeline can also train the binary classification task from two directories
-of feature HDF5 files instead of a single file containing `X`, `y` and
-`datetimes`. This mode is additive: the reducer, model files, hyperparameters,
-evaluation, and reporting stack are unchanged.
+The pipeline can also train the binary classification task from directories of
+feature HDF5 files instead of a single file containing `X`, `y` and
+`datetimes`. Two layouts are supported: class-separated `--vessel_dir` /
+`--noise_dir` (this section) and mixed-class `--data_dir` files with a
+per-window `y` (section 16.6). Both are additive: the reducer, model files,
+hyperparameters, evaluation, and reporting stack are unchanged.
 
 ### 16.1 Expected data layout
 
@@ -836,6 +838,63 @@ Practical guidance for `--mlflow_tracking_uri`:
 
 The behaviour is covered by `scripts/smoke_directory_mode.py` section 6
 (writability probe, save-first ordering, guarded logging, fail-fast CLI exit).
+
+### 16.6 Labeled single-directory mode (`--data_dir`)
+
+When each recording day is already one HDF5 file that mixes vessel and noise
+windows, pass that folder instead of `--vessel_dir` / `--noise_dir`. This layout
+is additive: the reducer, leave-one-day-out folds, scale factor, 500-channel
+contract, evaluation, and reporting are unchanged.
+
+* `--data_dir` contains HDF5 files. Each file is one date (the first `YYYYMMDD`
+  in the file name). Several files may still share a day; they form one fold.
+* Every file must contain `X` with shape `(n_windows, n_channels, n_points)`
+  and a per-window `y` dataset of the strings `"Vessel"` (class 1) and
+  `"Noise"` (class 0). Matching is case-insensitive after stripping whitespace.
+  Missing `y`, a length mismatch with `X`, or any other token fails loudly.
+  Numeric `0`/`1` labels are **not** accepted.
+* `datetime` is optional. When present (the extract name; `datetimes` is also
+  accepted as a legacy alias) it must be 1:1 with the windows and parseable as
+  ISO-8601; those timestamps are used. When absent, timestamps are synthesized
+  exactly as in section 16.1. Both keys in one file is an error. A bad or
+  short timestamp vector is an error — the loader never mixes file timestamps
+  with synthesized ones inside the same file.
+* `--data_dir` cannot be combined with `--vessel_dir` / `--noise_dir` or
+  `--h5_path`. Binary classification only.
+* Sensitivity² scaling, `--expected_channels` / `--expected_points`, per-file
+  reduction, and leave-one-day-out folds work as in the two-directory mode.
+  Because a file may mix classes, a 50-second instance can span vessel and
+  noise windows; the reducer's existing mid-target / majority rule applies.
+
+```bash
+python src/model_experiment_hdf5.py \
+  --use_directory_mode true \
+  --data_dir /data/das_features/by_day \
+  --scale_factor 83040899632726.72 \
+  --expected_channels 500 \
+  --expected_points 100 \
+  --model_file models/baseline_xgb_classification_model.py \
+  --is_NN false \
+  --is_regression false \
+  --n_seconds 50 \
+  --n_overlapping_seconds -10 \
+  --average_signals channel \
+  --apply_log true \
+  --instance_window 5 \
+  --use_mid_target true \
+  --join_higher_classes true \
+  --balance_classes unbalanced \
+  --random_state 42 \
+  --run_name xgboost-classification-labeled-dir \
+  --mlflow_experiment_name DAS-XGBoost-classification-directory \
+  --mlflow_tracking_uri sqlite:///mlflow.db
+```
+
+Validate real files with:
+
+```bash
+python scripts/validate_directory_data.py --data_dir /data/das_features/by_day
+```
 
 ## 17. Unused command-line arguments
 

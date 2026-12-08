@@ -13,7 +13,10 @@ checks, without touching the network:
   5. the loader fails loudly on: missing 'features' dataset, wrong shape,
      zero variance after log scaling, and folds without both classes;
   6. a full leave-one-day-out training run (TripletReducer -> executor)
-     produces metrics whose support matches the synthetic instance count.
+     produces metrics whose support matches the synthetic instance count;
+  7. labeled --data_dir files: per-window Vessel/Noise y, optional datetime
+     used when present else synthesized, fail-loudly on missing/bad y, and a
+     compact leave-one-day-out run through --data_dir.
 
 Usage:
     .venv/bin/python scripts/smoke_directory_mode.py
@@ -42,6 +45,7 @@ from directory_data_loader import (  # noqa: E402
     build_leave_one_day_folds,
     check_fold_leakage,
     load_directory_dataset,
+    load_labeled_directory_dataset,
 )
 
 PASSED = []
@@ -696,6 +700,246 @@ def test_tracking_failure_resilience(dataset: dict, root: str) -> None:
           "Processing fold" not in combined and not joblibs)
 
 
+def _write_labeled_h5(path: str, data: np.ndarray, labels: list, datetimes=None) -> None:
+    """Write a mixed-class feature file with utf-8 `y` and optional `datetime`."""
+    str_dt = h5py.string_dtype(encoding="utf-8")
+    with h5py.File(path, "w") as handle:
+        handle.create_dataset("X", data=data.astype(np.float64))
+        handle.create_dataset("y", data=np.array(labels, dtype=object), dtype=str_dt)
+        if datetimes is not None:
+            handle.create_dataset(
+                "datetime", data=np.array(list(datetimes), dtype=object), dtype=str_dt
+            )
+
+
+def make_labeled_dataset(root: str) -> dict:
+    """Two mixed-class days; day 2026-09-28 stores datetime, 2026-09-29 does not."""
+    data_dir = os.path.join(root, "labeled")
+    os.makedirs(data_dir, exist_ok=True)
+    rng = np.random.RandomState(99)
+    plan = {
+        "feat_mixed_20260928_data.h5": (12, 4e-30, True),
+        "feat_mixed_20260929_data.h5": (10, 3e-30, False),
+    }
+    manifest = {}
+    for fname, (n_windows, base, with_dt) in plan.items():
+        data = np.abs(base * (1.0 + 0.1 * rng.standard_normal(
+            (n_windows, N_CHANNELS, N_POINTS)))) + 1e-33
+        labels = ["Vessel" if i % 2 == 0 else "Noise" for i in range(n_windows)]
+        dts = None
+        if with_dt:
+            start = datetime(2026, 9, 28, 12, 0, 0)
+            dts = [(start + timedelta(seconds=10 * i)).isoformat() for i in range(n_windows)]
+        path = os.path.join(data_dir, fname)
+        _write_labeled_h5(path, data, labels, dts)
+        day = "2026-09-28" if "20260928" in fname else "2026-09-29"
+        manifest[fname] = {
+            "path": path, "n_windows": n_windows, "day": day,
+            "with_datetime": with_dt, "labels": labels, "datetimes": dts,
+        }
+    return {"data_dir": data_dir, "manifest": manifest}
+
+
+def test_labeled_loader(dataset: dict) -> dict:
+    print("\n[7] Labeled --data_dir: per-window y, optional datetime")
+    loaded = load_labeled_directory_dataset(
+        dataset["data_dir"],
+        scale_factor=DEFAULT_SCALE_FACTOR,
+        expected_channels=N_CHANNELS,
+        expected_points=N_POINTS,
+    )
+    y = loaded["y"]
+    dts = loaded["datetimes"]
+    src = loaded["source_file"]
+
+    check("labeled X channels/points preserved (no crop to 250)",
+          loaded["X"].shape[1] == N_CHANNELS and loaded["X"].shape[2] == N_POINTS)
+    check("labeled dataset contains both classes",
+          set(np.unique(y).tolist()) == {0, 1})
+
+    # Per-window labels match the stored Vessel/Noise strings.
+    mismatch = 0
+    for fname, meta in dataset["manifest"].items():
+        want = [1 if lab == "Vessel" else 0 for lab in meta["labels"]]
+        got = [int(y[i]) for i, s in enumerate(src) if os.path.basename(s) == fname]
+        if got != want:
+            mismatch += 1
+    check("per-window y maps Vessel->1 and Noise->0", mismatch == 0,
+          f"{mismatch} file(s) mismatched")
+
+    # File with datetime uses those stamps; file without is synthesized at 10 s.
+    rec_by_name = {os.path.basename(r["source"]): r for r in loaded["file_records"]}
+    rec_dt = rec_by_name["feat_mixed_20260928_data.h5"]
+    rec_syn = rec_by_name["feat_mixed_20260929_data.h5"]
+    check("datetime dataset is used when present",
+          rec_dt["datetime_source"] == "file" and rec_dt["datetime_key"] == "datetime")
+    check("timestamps are synthesized when datetime is absent",
+          rec_syn["datetime_source"] == "synthetic")
+    stored = dataset["manifest"]["feat_mixed_20260928_data.h5"]["datetimes"]
+    file_dts = [d for d, s in zip(dts, src) if os.path.basename(s) == "feat_mixed_20260928_data.h5"]
+    check("file timestamps match the stored datetime dataset", file_dts == stored)
+    # fromisoformat must succeed: directory CV parses every stamp this way.
+    parse_ok = True
+    parsed = []
+    try:
+        parsed = [datetime.fromisoformat(d) for d in dts]
+    except ValueError:
+        parse_ok = False
+    check("every timestamp is datetime.fromisoformat-safe", parse_ok)
+    syn_times = [d for d, s in zip(parsed, src)
+                 if os.path.basename(s) == "feat_mixed_20260929_data.h5"]
+    syn_diffs = {(syn_times[i + 1] - syn_times[i]).total_seconds()
+                 for i in range(len(syn_times) - 1)}
+    check("synthesized timestamps in a datetime-less file are spaced 10 s",
+          syn_diffs == {10.0})
+
+    folds = build_leave_one_day_folds(loaded)
+    check("labeled mixed-class days produce two leave-one-day-out folds",
+          [f[0] for f in folds] == ["2026-09-28", "2026-09-29"],
+          str([f[0] for f in folds]))
+    return loaded
+
+
+def test_labeled_fail_loudly(root: str) -> None:
+    print("\n[7b] Labeled directory fail-loudly behaviour")
+    rng = np.random.RandomState(1)
+
+    def _power(n):
+        return np.abs(3e-30 * (1 + 0.1 * rng.standard_normal((n, N_CHANNELS, N_POINTS)))) + 1e-33
+
+    # Missing y.
+    bad = os.path.join(root, "labeled_missing_y")
+    os.makedirs(bad, exist_ok=True)
+    with h5py.File(os.path.join(bad, "feat_20260928_data.h5"), "w") as handle:
+        handle.create_dataset("X", data=_power(6))
+    expect_error("labeled file missing 'y' raises",
+                 lambda: load_labeled_directory_dataset(bad, expected_channels=N_CHANNELS))
+
+    # Unknown label token.
+    bad2 = os.path.join(root, "labeled_bad_y")
+    os.makedirs(bad2, exist_ok=True)
+    _write_labeled_h5(os.path.join(bad2, "feat_20260928_data.h5"),
+                      _power(6), ["Vessel", "Ship"] + ["Noise"] * 4)
+    expect_error("unknown y token raises",
+                 lambda: load_labeled_directory_dataset(bad2, expected_channels=N_CHANNELS))
+
+    # Numeric y is not accepted.
+    bad3 = os.path.join(root, "labeled_numeric_y")
+    os.makedirs(bad3, exist_ok=True)
+    with h5py.File(os.path.join(bad3, "feat_20260928_data.h5"), "w") as handle:
+        handle.create_dataset("X", data=_power(6))
+        handle.create_dataset("y", data=np.array([1, 0, 1, 0, 1, 0], dtype=np.int8))
+    expect_error("numeric y raises (Vessel/Noise strings required)",
+                 lambda: load_labeled_directory_dataset(bad3, expected_channels=N_CHANNELS))
+
+    # datetime length mismatch.
+    bad4 = os.path.join(root, "labeled_dt_len")
+    os.makedirs(bad4, exist_ok=True)
+    labels = ["Vessel", "Noise"] * 3
+    dts = [(datetime(2026, 9, 28) + timedelta(seconds=10 * i)).isoformat() for i in range(3)]
+    _write_labeled_h5(os.path.join(bad4, "feat_20260928_data.h5"), _power(6), labels, dts)
+    expect_error("datetime length mismatch raises",
+                 lambda: load_labeled_directory_dataset(bad4, expected_channels=N_CHANNELS))
+
+    # Both datetime and datetimes present.
+    bad5 = os.path.join(root, "labeled_both_dt")
+    os.makedirs(bad5, exist_ok=True)
+    path = os.path.join(bad5, "feat_20260928_data.h5")
+    _write_labeled_h5(path, _power(6), labels,
+                      [(datetime(2026, 9, 28) + timedelta(seconds=10 * i)).isoformat()
+                       for i in range(6)])
+    str_dt = h5py.string_dtype(encoding="utf-8")
+    with h5py.File(path, "a") as handle:
+        handle.create_dataset(
+            "datetimes",
+            data=np.array(["2026-01-01T00:00:00"] * 6, dtype=object),
+            dtype=str_dt,
+        )
+    expect_error("both datetime and datetimes keys raise",
+                 lambda: load_labeled_directory_dataset(bad5, expected_channels=N_CHANNELS))
+
+    # Split-directory mode still ignores y/datetime when they are present.
+    split_root = os.path.join(root, "split_ignores_y")
+    vdir = os.path.join(split_root, "vessel")
+    ndir = os.path.join(split_root, "noise")
+    os.makedirs(vdir, exist_ok=True)
+    os.makedirs(ndir, exist_ok=True)
+    _write_labeled_h5(os.path.join(vdir, "feat_vessel_20260928_data.h5"),
+                      _power(8), ["Noise"] * 8,  # would be class 0 if y were read
+                      ["2026-09-28T00:00:00"] * 8)
+    with h5py.File(os.path.join(ndir, "feat_noise_20260929_data.h5"), "w") as handle:
+        handle.create_dataset("X", data=_power(8))
+    split = load_directory_dataset(vdir, ndir, expected_channels=N_CHANNELS)
+    vessel_y = [int(v) for v, s in zip(split["y"], split["source_file"])
+                if "vessel" in os.path.basename(s)]
+    check("split-directory mode ignores y even when present (labels from the folder)",
+          vessel_y and all(v == 1 for v in vessel_y), str(set(vessel_y)))
+    rec = split["file_records"][0]
+    check("split-directory mode ignores datetime even when present",
+          rec.get("datetime_source") == "synthetic")
+
+
+def test_labeled_cli(dataset: dict, root: str) -> None:
+    print("\n[7c] Labeled --data_dir CLI wiring")
+    env = dict(os.environ, PYTHONPATH=SRC_DIR)
+    model = os.path.join(REPO_ROOT, "models", "baseline_xgb_classification_model.py")
+    cli = os.path.join(SRC_DIR, "model_experiment_hdf5.py")
+
+    proc = subprocess.run(
+        [sys.executable, cli, "--use_directory_mode", "true", "--model_file", model],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=30,
+    )
+    combined = proc.stdout + proc.stderr
+    check("CLI without --data_dir or class dirs fails", proc.returncode != 0)
+    check("CLI error mentions --data_dir", "--data_dir" in combined)
+
+    proc = subprocess.run(
+        [sys.executable, cli,
+         "--use_directory_mode", "true",
+         "--data_dir", dataset["data_dir"],
+         "--vessel_dir", os.path.join(root, "vessel"),
+         "--noise_dir", os.path.join(root, "noise"),
+         "--model_file", model],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=30,
+    )
+    combined = proc.stdout + proc.stderr
+    check("CLI rejects --data_dir combined with --vessel_dir/--noise_dir",
+          proc.returncode != 0 and "cannot be combined" in combined)
+
+    results_dir = os.path.join(root, "labeled_results")
+    mlflow_uri = "sqlite:///" + os.path.join(root, "labeled_mlflow.db").replace("\\", "/")
+    cmd = [
+        sys.executable, cli,
+        "--use_directory_mode", "true",
+        "--data_dir", dataset["data_dir"],
+        "--scale_factor", str(DEFAULT_SCALE_FACTOR),
+        "--expected_channels", str(N_CHANNELS),
+        "--expected_points", str(N_POINTS),
+        "--model_file", model,
+        "--n_seconds", "50",
+        "--n_overlapping_seconds", "-10",
+        "--average_signals", "channel",
+        "--apply_log", "true",
+        "--instance_window", "5",
+        "--balance_classes", "unbalanced",
+        "--random_state", "42",
+        "--results_dir", results_dir,
+        "--log_dir", os.path.join(root, "labeled_logs"),
+        "--mlflow_tracking_uri", mlflow_uri,
+        "--mlflow_experiment_name", "smoke-labeled-dir",
+        "--run_name", "smoke-labeled",
+    ]
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=1200)
+    check("labeled --data_dir pipeline exits 0", proc.returncode == 0,
+          f"rc={proc.returncode}\n--- stderr tail ---\n{proc.stderr[-2000:]}")
+    if proc.returncode != 0:
+        return
+    joblibs, models = _find_result_files(results_dir)
+    check("labeled run wrote metrics joblib", len(joblibs) >= 1, str(joblibs))
+    check("labeled run wrote model joblib", len(models) >= 1, str(models))
+
+
 def main() -> int:
     root = tempfile.mkdtemp(prefix="das_directory_smoke_")
     print(f"Smoke workspace: {root}")
@@ -707,6 +951,10 @@ def main() -> int:
         test_fail_loudly(dataset, root)
         test_end_to_end(dataset, root)
         test_tracking_failure_resilience(dataset, root)
+        labeled = make_labeled_dataset(root)
+        test_labeled_loader(labeled)
+        test_labeled_fail_loudly(root)
+        test_labeled_cli(labeled, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
