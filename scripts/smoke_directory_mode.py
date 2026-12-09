@@ -16,7 +16,9 @@ checks, without touching the network:
      produces metrics whose support matches the synthetic instance count;
   7. labeled --data_dir files: per-window Vessel/Noise y, optional datetime
      used when present else synthesized, fail-loudly on missing/bad y, and a
-     compact leave-one-day-out run through --data_dir.
+     compact leave-one-day-out run through --data_dir;
+  8. alternative sklearn-style classifiers (logreg, LightGBM, HGB, RF)
+     load, fit, and emit predict_proba on a tiny random batch.
 
 Usage:
     .venv/bin/python scripts/smoke_directory_mode.py
@@ -954,6 +956,39 @@ def test_labeled_cli(dataset: dict, root: str) -> None:
     check("labeled run wrote model joblib", len(models) >= 1, str(models))
 
 
+def test_alt_classifiers() -> None:
+    print("\n[8] Alternative sklearn-style classifiers (load / fit / predict_proba)")
+    import importlib.util
+
+    rng = np.random.RandomState(0)
+    X = rng.standard_normal((40, 500)).astype(np.float64)
+    y = rng.randint(0, 2, size=40)
+    X_test = rng.standard_normal((8, 500)).astype(np.float64)
+    model_files = [
+        "baseline_logreg_classification_model.py",
+        "baseline_lgbm_classification_model.py",
+        "baseline_hgb_classification_model.py",
+        "baseline_rf_classification_model.py",
+    ]
+    for name in model_files:
+        path = os.path.join(REPO_ROOT, "models", name)
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+            est = mod.load_model()
+            est.fit(X, y)
+            proba = est.predict_proba(X_test)
+            ok = (
+                hasattr(est, "predict")
+                and proba.shape == (8, 2)
+                and np.all(np.isfinite(proba))
+            )
+            check(f"{name} fits and predict_proba is (n, 2)", ok, str(getattr(proba, "shape", None)))
+        except Exception as exc:
+            check(f"{name} fits and predict_proba is (n, 2)", False, f"{type(exc).__name__}: {exc}")
+
+
 def main() -> int:
     root = tempfile.mkdtemp(prefix="das_directory_smoke_")
     print(f"Smoke workspace: {root}")
@@ -969,6 +1004,7 @@ def main() -> int:
         test_labeled_loader(labeled)
         test_labeled_fail_loudly(root)
         test_labeled_cli(labeled, root)
+        test_alt_classifiers()
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

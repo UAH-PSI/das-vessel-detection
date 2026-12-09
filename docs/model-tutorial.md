@@ -1,9 +1,13 @@
 # Tutorial: developing regression and classification models
 
-This tutorial walks through adding a model to the DAS vessel experiment framework, testing it on one day, running the full day-based experiment, and reading the results. The repository supplies the two baseline models:
+This tutorial walks through adding a model to the DAS vessel experiment framework, testing it on one day, running the full day-based experiment, and reading the results. The repository supplies the two XGBoost baselines plus sklearn-style classification alternatives for `--data_dir` comparisons:
 
 - `models/baseline_xgb_regression_model.py`;
-- `models/baseline_xgb_classification_model.py`.
+- `models/baseline_xgb_classification_model.py`;
+- `models/baseline_logreg_classification_model.py` (linear diagnostic);
+- `models/baseline_lgbm_classification_model.py`;
+- `models/baseline_hgb_classification_model.py`;
+- `models/baseline_rf_classification_model.py`.
 
 The NN paths create new model files from the code contracts shown in Sections
 6 and 7; prebuilt NN model files are intentionally not distributed.
