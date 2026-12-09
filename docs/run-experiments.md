@@ -164,6 +164,10 @@ The task switch and model-family switch are independent:
 |-------------------------------|------------------:|----------:|----------------------------------------------------------|
 | XGBoost regression            |            `true` |   `false` | `models/baseline_xgb_regression_model.py`                |
 | XGBoost classification        |           `false` |   `false` | `models/baseline_xgb_classification_model.py`            |
+| Logistic regression (linear baseline) | `false` | `false` | `models/baseline_logreg_classification_model.py` |
+| LightGBM classification       |           `false` |   `false` | `models/baseline_lgbm_classification_model.py`           |
+| HistGradientBoosting          |           `false` |   `false` | `models/baseline_hgb_classification_model.py`            |
+| Random forest classification  |           `false` |   `false` | `models/baseline_rf_classification_model.py`             |
 | Neural-network regression     |            `true` |    `true` | Create a model using the [model tutorial](model-tutorial.md) |
 | Neural-network classification |           `false` |    `true` | Create a model using the [model tutorial](model-tutorial.md) |
 
@@ -179,6 +183,17 @@ scripts/run_xgb_classif_baseline_all_folds-best.sh
 ```
 
 They reproduce the quick-start commands with the best XGBoost settings identified in the experiment sequence.
+
+For mixed-class `--data_dir` vessel/noise runs, compare algorithms with the same reducer and leave-one-day-out folds (set `DATA_DIR` or pass the folder as the argument):
+
+```text
+scripts/run_logreg_classif_labeled_dir.sh   # linear baseline; run this first
+scripts/run_lgbm_classif_labeled_dir.sh
+scripts/run_hgb_classif_labeled_dir.sh
+scripts/run_rf_classif_labeled_dir.sh
+```
+
+If logistic regression also lands near AUC 0.5, a different tree library will not recover ranking; inspect scale, labels, and per-day feature range before a long CV.
 
 ## 4. Command-line controls by purpose
 
@@ -897,6 +912,8 @@ Validate real files with:
 ```bash
 python scripts/validate_directory_data.py --data_dir /data/das_features/by_day
 ```
+
+To swap only the estimator, keep the flags above and change `--model_file` / `--run_name`, or use the labeled-directory launchers in section 3 (`DATA_DIR=/data/das_features/by_day scripts/run_logreg_classif_labeled_dir.sh`).
 
 ## 17. Unused command-line arguments
 
